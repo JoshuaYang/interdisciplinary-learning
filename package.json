@@ -29,6 +29,7 @@
     "lucide-react": "^0.475.0",
     "maath": "^0.10.8",
     "motion": "^12.4.0",
+    "mp4-muxer": "^5.2.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwind-merge": "^3.0.1",

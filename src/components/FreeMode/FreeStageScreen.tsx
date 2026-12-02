@@ -5,13 +5,23 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
+  Film,
   HelpCircle,
+  Loader2,
   RotateCcw,
   Shield,
   Target,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { useFreeChemStore } from '../../store/useFreeChemStore';
+import { useChemStore } from '../../store/useChemStore';
+import {
+  exportFreeStagesVideo,
+  triggerBlobDownload,
+  type VideoExportProgress,
+} from '../../engine/freeVideoExporter';
 import { CustomSelect } from '../Common/CustomSelect';
 import { ReactionPESHUD } from '../Common/ReactionPESHUD';
 import { CurvedMechanismArrows, type ArrowSpec } from '../Common/CurvedArrowFX';
@@ -42,11 +52,13 @@ export const FreeStageScreen: React.FC = () => {
 
   const goStage = useFreeChemStore((s) => s.goStage);
   const play = useFreeChemStore((s) => s.play);
+  const pause = useFreeChemStore((s) => s.pause);
   const restart = useFreeChemStore((s) => s.restart);
   const triggerResetView = useFreeChemStore((s) => s.triggerResetView);
   const setProgress = useFreeChemStore((s) => s.setProgress);
   const setSpeed = useFreeChemStore((s) => s.setSpeed);
   const setScreen = useFreeChemStore((s) => s.setScreen);
+  const showToast = useChemStore((s) => s.showToast);
 
   const stageRef = useRef<HTMLElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -56,6 +68,17 @@ export const FreeStageScreen: React.FC = () => {
   const [showArrows, setShowArrows] = useState(true);
   const [showVdwShell, setShowVdwShell] = useState(false);
   const [focusedAtomId, setFocusedAtomId] = useState<string | null>(null);
+
+  // Video export state
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<VideoExportProgress | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+    };
+  }, []);
 
   // User Deduction state for Broken & Formed Covalent Bonds
   const [userBrokenBonds, setUserBrokenBonds] = useState<string[]>([]);
@@ -770,6 +793,57 @@ export const FreeStageScreen: React.FC = () => {
     setSolvedStages((prev) => ({ ...prev, [currentStage.stageId]: true }));
   };
 
+  const handleExportVideo = async () => {
+    if (exporting || !compiledStages.length) return;
+    pause();
+
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExporting(true);
+    setExportProgress({
+      percent: 0,
+      stageIndex: 0,
+      totalStages: compiledStages.length,
+      stageName: compiledStages[0].name,
+      engine: 'webcodecs',
+      phase: 'rendering',
+    });
+
+    try {
+      const result = await exportFreeStagesVideo({
+        stages: compiledStages,
+        speed,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        rotation: { ...rotationRef.current },
+        zoom: zoomRef.current,
+        showArrows: showArrowsRef.current,
+        showVdwShell: showVdwShellRef.current,
+        signal: controller.signal,
+        onProgress: (info) => setExportProgress(info),
+      });
+
+      triggerBlobDownload(result.blob, result.filename);
+      const formatTag = result.mimeType.includes('mp4') ? 'MP4' : 'WebM';
+      showToast(`Animation exported (${formatTag}, ${result.durationSec.toFixed(1)}s)`, 'success');
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        showToast('Video export cancelled', 'info');
+      } else {
+        showToast(`Video export failed: ${err?.message || 'Unknown error'}`, 'error');
+      }
+    } finally {
+      setExporting(false);
+      setExportProgress(null);
+      exportAbortRef.current = null;
+    }
+  };
+
+  const handleCancelExport = () => {
+    exportAbortRef.current?.abort();
+  };
+
   const sampledFrame = sampleFreeStage(currentStage, progress);
   const selectedAtom = selection ? sampledFrame.atoms[selection] : null;
   const uniqueElements = [
@@ -1273,9 +1347,80 @@ export const FreeStageScreen: React.FC = () => {
             >
               <RotateCcw size={16} />
             </button>
+            <button
+              type="button"
+              className="toolbar-btn-outline stage-export-video-btn"
+              title="Export full reaction animation as HD video"
+              aria-label="Export full reaction animation as HD video"
+              disabled={exporting || compiledStages.length === 0}
+              onClick={handleExportVideo}
+            >
+              {exporting ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
+              <span>{exporting ? 'Exporting…' : 'Export Video'}</span>
+            </button>
           </div>
         </div>
       </footer>
+
+      {/* HD Video Export Progress Overlay */}
+      {exporting && exportProgress && (
+        <div className="video-export-backdrop" role="dialog" aria-modal="true" aria-label="Exporting Animation">
+          <div className="video-export-modal">
+            <div className="video-export-header">
+              <div className="video-export-title-group">
+                <Film size={18} className="video-export-icon" />
+                <div>
+                  <h4>Exporting Full Animation</h4>
+                  <span className="video-export-engine-pill">
+                    {exportProgress.engine === 'webcodecs'
+                      ? 'HD 720p MP4 · WebCodecs'
+                      : 'HD 720p · MediaRecorder Fallback'}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="video-export-close-btn"
+                title="Cancel export"
+                aria-label="Cancel export"
+                onClick={handleCancelExport}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="video-export-body">
+              <div className="video-export-status-row">
+                <span className="video-export-stage-text">
+                  {exportProgress.phase === 'finalizing'
+                    ? 'Finalizing video container…'
+                    : `Rendering Stage ${exportProgress.stageIndex + 1}/${exportProgress.totalStages}: ${exportProgress.stageName}`}
+                </span>
+                <span className="video-export-pct mono">{exportProgress.percent}%</span>
+              </div>
+              <div className="video-export-track">
+                <div
+                  className="video-export-fill"
+                  style={{ width: `${Math.max(2, exportProgress.percent)}%` }}
+                />
+              </div>
+              <p className="video-export-hint">
+                Rendering offscreen with titles, equations, and reaction conditions. Your download will start automatically.
+              </p>
+            </div>
+
+            <div className="video-export-footer">
+              <button
+                type="button"
+                className="toolbar-btn-outline"
+                onClick={handleCancelExport}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
