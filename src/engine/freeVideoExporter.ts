@@ -637,6 +637,19 @@ function composeFrame(
     ctx.fill();
     ctx.fillStyle = condFg;
     ctx.fillText(condLabel, badgeX + 10, headerPadY + 13);
+    badgeX += condW + 10;
+  }
+
+  // Solvent / Medium Pill
+  if (stage.solvent) {
+    const solvLabel = `Solvent: ${stage.solvent}`;
+    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const solvW = ctx.measureText(solvLabel).width + 20;
+    drawRoundedRect(ctx, badgeX, headerPadY, solvW, 26, 13);
+    ctx.fillStyle = 'rgba(124, 58, 237, 0.14)';
+    ctx.fill();
+    ctx.fillStyle = '#6d28d9';
+    ctx.fillText(solvLabel, badgeX + 10, headerPadY + 13);
   }
 
   // Stage Title

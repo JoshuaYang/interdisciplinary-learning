@@ -6,9 +6,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Droplets,
   Film,
   HelpCircle,
   Loader2,
+  Move,
   RotateCcw,
   Shield,
   Target,
@@ -33,6 +35,7 @@ import {
   type FreeStageLabelInstance,
 } from '../../engine/freeReactionEngine';
 import {
+  ELEMENT_MAP,
   RADICAL_COLOR,
   SELECTION_EMISSIVE,
   getElementColor,
@@ -40,6 +43,50 @@ import {
   getElementRadius,
   getElementSpriteTexture,
 } from '../../engine/cpkPalette';
+
+type ChemicalBondType = 'covalent' | 'ionic' | 'metallic';
+
+const BOND_TYPE_OPTIONS: { id: ChemicalBondType; label: string }[] = [
+  { id: 'covalent', label: 'Covalent' },
+  { id: 'ionic', label: 'Ionic' },
+  { id: 'metallic', label: 'Metallic' },
+];
+
+const METAL_CATEGORIES = new Set([
+  'alkali-metal',
+  'alkaline-earth',
+  'transition',
+  'post-transition',
+  'lanthanide',
+  'actinide',
+]);
+
+function classifyChemicalBond(bondLabel: string): {
+  primary: ChemicalBondType;
+  accepted: ChemicalBondType[];
+} {
+  const parts = bondLabel.split(/[—\-]/).map((s) => s.trim());
+  if (parts.length !== 2) {
+    return { primary: 'covalent', accepted: ['covalent'] };
+  }
+  const [e1, e2] = parts;
+  const c1 = ELEMENT_MAP[e1]?.category;
+  const c2 = ELEMENT_MAP[e2]?.category;
+  const m1 = c1 ? METAL_CATEGORIES.has(c1) : false;
+  const m2 = c2 ? METAL_CATEGORIES.has(c2) : false;
+
+  if (m1 && m2) {
+    return { primary: 'metallic', accepted: ['metallic'] };
+  }
+  if (m1 !== m2) {
+    const nonMetal = m1 ? e2 : e1;
+    const isStrongElectronegative = ['F', 'Cl', 'Br', 'I', 'O', 'N', 'S'].includes(nonMetal);
+    return isStrongElectronegative
+      ? { primary: 'ionic', accepted: ['ionic', 'covalent'] }
+      : { primary: 'covalent', accepted: ['covalent', 'ionic'] };
+  }
+  return { primary: 'covalent', accepted: ['covalent'] };
+}
 
 export const FreeStageScreen: React.FC = () => {
   const compiledStages = useFreeChemStore((s) => s.compiledStages);
@@ -58,6 +105,11 @@ export const FreeStageScreen: React.FC = () => {
   const setProgress = useFreeChemStore((s) => s.setProgress);
   const setSpeed = useFreeChemStore((s) => s.setSpeed);
   const setScreen = useFreeChemStore((s) => s.setScreen);
+  const setStageMoleculeOffset = useFreeChemStore((s) => s.setStageMoleculeOffset);
+  const resetStageMoleculeOffsets = useFreeChemStore((s) => s.resetStageMoleculeOffsets);
+  const stageDeductions = useFreeChemStore((s) => s.stageDeductions);
+  const updateStageDeduction = useFreeChemStore((s) => s.updateStageDeduction);
+  const stages = useFreeChemStore((s) => s.stages);
   const showToast = useChemStore((s) => s.showToast);
 
   const stageRef = useRef<HTMLElement>(null);
@@ -67,6 +119,7 @@ export const FreeStageScreen: React.FC = () => {
 
   const [showArrows, setShowArrows] = useState(true);
   const [showVdwShell, setShowVdwShell] = useState(false);
+  const [moveMode, setMoveMode] = useState(false);
   const [focusedAtomId, setFocusedAtomId] = useState<string | null>(null);
 
   // Video export state
@@ -80,14 +133,20 @@ export const FreeStageScreen: React.FC = () => {
     };
   }, []);
 
-  // User Deduction state for Broken & Formed Covalent Bonds
-  const [userBrokenBonds, setUserBrokenBonds] = useState<string[]>([]);
-  const [userFormedBonds, setUserFormedBonds] = useState<string[]>([]);
-  const [deductionFeedback, setDeductionFeedback] = useState<{ ok: boolean; message: string } | null>(null);
-  const [solvedStages, setSolvedStages] = useState<Record<string, boolean>>({});
+  const currentStage = compiledStages[stageIndex] || compiledStages[0];
+
+  // Persisted per-stage Deduction state (survives stage switches & page reloads)
+  const currentDeduction = currentStage ? stageDeductions[currentStage.stageId] : undefined;
+  const userBrokenBonds = currentDeduction?.brokenBonds ?? [];
+  const userFormedBonds = currentDeduction?.formedBonds ?? [];
+  const userBrokenBondTypes = currentDeduction?.brokenBondTypes ?? ['covalent'];
+  const userFormedBondTypes = currentDeduction?.formedBondTypes ?? ['covalent'];
+  const deductionFeedback = currentDeduction?.feedback ?? null;
+  const isCurrentStageSolved = Boolean(currentDeduction?.solved);
 
   const showArrowsRef = useRef(true);
   const showVdwShellRef = useRef(false);
+  const moveModeRef = useRef(false);
   const focusedAtomIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -98,11 +157,13 @@ export const FreeStageScreen: React.FC = () => {
     showVdwShellRef.current = showVdwShell;
   }, [showVdwShell]);
 
+  useEffect(() => {
+    moveModeRef.current = moveMode;
+  }, [moveMode]);
+
   const rotationRef = useRef({ x: 0.14, y: 0.16 });
   const zoomRef = useRef(1);
   const currentSampleRef = useRef<FreeSampledFrame | null>(null);
-
-  const currentStage = compiledStages[stageIndex] || compiledStages[0];
 
   useEffect(() => {
     rotationRef.current = { x: 0.14, y: 0.16 };
@@ -285,6 +346,23 @@ export const FreeStageScreen: React.FC = () => {
     const targetPivot = new THREE.Vector3(0, 0, 0);
     let targetZoom = 1.0;
 
+    // Live drag state for repositioning a molecule smoothly before committing to store
+    let draggingMol: {
+      pointerId: number;
+      role: 'reactants' | 'products';
+      instanceIdx: number;
+      atomIds: Set<string>;
+      deltaX: number;
+      deltaY: number;
+    } | null = null;
+
+    const getAtomPos = (id: string, basePos: [number, number, number]): [number, number, number] => {
+      if (draggingMol && draggingMol.atomIds.has(id)) {
+        return [basePos[0] + draggingMol.deltaX, basePos[1] + draggingMol.deltaY, basePos[2]];
+      }
+      return basePos;
+    };
+
     const draw = (state: FreeSampledFrame, prog: number) => {
       const st = useFreeChemStore.getState();
       syncLabels(prog);
@@ -328,7 +406,7 @@ export const FreeStageScreen: React.FC = () => {
         obj.mesh.visible = true;
         obj.label.visible = true;
         const radius = getElementRadius(a.element);
-        obj.mesh.position.fromArray(a.position);
+        obj.mesh.position.fromArray(getAtomPos(id, a.position));
         const meshMat = obj.mesh.material as THREE.MeshStandardMaterial;
         meshMat.opacity = a.opacity;
         meshMat.depthWrite = a.opacity > 0.7;
@@ -373,8 +451,8 @@ export const FreeStageScreen: React.FC = () => {
           pair.forEach((m) => (m.visible = false));
           continue;
         }
-        const a = new THREE.Vector3(...state.atoms[b.atoms[0]].position);
-        const z = new THREE.Vector3(...state.atoms[b.atoms[1]].position);
+        const a = new THREE.Vector3(...getAtomPos(b.atoms[0], state.atoms[b.atoms[0]].position));
+        const z = new THREE.Vector3(...getAtomPos(b.atoms[1], state.atoms[b.atoms[1]].position));
         const direction = z.clone().sub(a);
         const len = direction.length();
         const dirNorm = direction.clone().normalize();
@@ -477,7 +555,7 @@ export const FreeStageScreen: React.FC = () => {
         }
         node.style.display = '';
         const positions = validIds.map((id) =>
-          worldToScreen(state.atoms[id].position)
+          worldToScreen(getAtomPos(id, state.atoms[id].position))
         );
         const x = positions.reduce((s, p) => s + p.x, 0) / positions.length;
         const bottom = Math.max(...positions.map((p) => p.y));
@@ -519,6 +597,41 @@ export const FreeStageScreen: React.FC = () => {
       vp.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       dragDistance = 0;
+
+      // In Move Mode or when holding Shift, check if user clicked a molecule to drag its position
+      if (moveModeRef.current || e.shiftKey) {
+        const rect = vp.getBoundingClientRect();
+        raycaster.setFromCamera(
+          new THREE.Vector2(
+            ((e.clientX - rect.left) / rect.width) * 2 - 1,
+            -((e.clientY - rect.top) / rect.height) * 2 + 1
+          ),
+          camera
+        );
+        const hit = raycaster.intersectObjects([...meshes.values()].map((m) => m.mesh));
+        const hitId = hit[0]?.object.userData.id as string | undefined;
+        if (hitId) {
+          const st = useFreeChemStore.getState();
+          const useProductList =
+            currentStage.processType === 'reaction' && st.progress >= 0.52;
+          const labelList = useProductList
+            ? currentStage.productLabels
+            : currentStage.reactantLabels;
+          const inst = labelList.find((l) => l.atomIds.includes(hitId));
+          if (inst && inst.role && typeof inst.instanceIdx === 'number') {
+            st.pause();
+            draggingMol = {
+              pointerId: e.pointerId,
+              role: inst.role,
+              instanceIdx: inst.instanceIdx,
+              atomIds: new Set(inst.atomIds),
+              deltaX: 0,
+              deltaY: 0,
+            };
+            vp.style.cursor = 'grabbing';
+          }
+        }
+      }
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -528,6 +641,24 @@ export const FreeStageScreen: React.FC = () => {
       const dy = e.clientY - old.y;
       dragDistance += Math.abs(dx) + Math.abs(dy);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (draggingMol && draggingMol.pointerId === e.pointerId) {
+        const worldUnitsPerPx = (camera.top - camera.bottom) / Math.max(1, height);
+        const deltaWorld = new THREE.Vector3(
+          dx * worldUnitsPerPx,
+          -dy * worldUnitsPerPx,
+          0
+        );
+        const invQuat = root.quaternion.clone().invert();
+        deltaWorld.applyQuaternion(invQuat);
+        draggingMol.deltaX += deltaWorld.x;
+        draggingMol.deltaY += deltaWorld.y;
+        if (currentSampleRef.current) {
+          draw(currentSampleRef.current, useFreeChemStore.getState().progress);
+        }
+        return;
+      }
+
       rotationRef.current.y += dx * 0.007;
       rotationRef.current.x = Math.max(
         -1.3,
@@ -542,6 +673,27 @@ export const FreeStageScreen: React.FC = () => {
       if (!pointers.has(e.pointerId)) return;
       const click = dragDistance < 5 && pointers.size === 1;
       pointers.delete(e.pointerId);
+
+      if (draggingMol && draggingMol.pointerId === e.pointerId) {
+        const finished = draggingMol;
+        draggingMol = null;
+        vp.style.cursor = moveModeRef.current ? 'grab' : '';
+        if (Math.hypot(finished.deltaX, finished.deltaY) > 0.02) {
+          const st = useFreeChemStore.getState();
+          const rawStage = st.stages.find((s) => s.id === currentStage.stageId);
+          const offMap =
+            finished.role === 'reactants'
+              ? rawStage?.reactantOffsets
+              : rawStage?.productOffsets;
+          const prev = offMap?.[finished.instanceIdx] || [0, 0];
+          st.setStageMoleculeOffset(currentStage.stageId, finished.role, finished.instanceIdx, [
+            prev[0] + finished.deltaX,
+            prev[1] + finished.deltaY,
+          ]);
+        }
+        return;
+      }
+
       if (click) {
         const rect = vp.getBoundingClientRect();
         raycaster.setFromCamera(
@@ -684,15 +836,6 @@ export const FreeStageScreen: React.FC = () => {
     );
   }
 
-  // Reset deduction inputs when current stage changes
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  useEffect(() => {
-    if (!currentStage) return;
-    setUserBrokenBonds([]);
-    setUserFormedBonds([]);
-    setDeductionFeedback(null);
-  }, [currentStage?.stageId]);
-
   // Available bond options extracted from stage + common covalent bonds
   // eslint-disable-next-line react-hooks/rules-of-hooks
   const availableBondOptions = useMemo(() => {
@@ -711,20 +854,40 @@ export const FreeStageScreen: React.FC = () => {
   }, [currentStage]);
 
   const toggleBondSelection = (role: 'broken' | 'formed', bondLabel: string) => {
+    if (!currentStage) return;
     const isBroken = role === 'broken';
     const currentList = isBroken ? userBrokenBonds : userFormedBonds;
-    const setter = isBroken ? setUserBrokenBonds : setUserFormedBonds;
+    const patchKey = isBroken ? 'brokenBonds' : 'formedBonds';
 
     if (bondLabel === 'None') {
-      setter(currentList.includes('None') ? [] : ['None']);
+      updateStageDeduction(currentStage.stageId, {
+        [patchKey]: currentList.includes('None') ? [] : ['None'],
+      });
       return;
     }
 
     const withoutNone = currentList.filter((b) => b !== 'None');
-    if (withoutNone.includes(bondLabel)) {
-      setter(withoutNone.filter((b) => b !== bondLabel));
+    const nextList = withoutNone.includes(bondLabel)
+      ? withoutNone.filter((b) => b !== bondLabel)
+      : [...withoutNone, bondLabel];
+    updateStageDeduction(currentStage.stageId, { [patchKey]: nextList });
+  };
+
+  const toggleBondTypeSelection = (role: 'broken' | 'formed', bondType: ChemicalBondType) => {
+    if (!currentStage) return;
+    const isBroken = role === 'broken';
+    const current = isBroken ? userBrokenBondTypes : userFormedBondTypes;
+    const patchKey = isBroken ? 'brokenBondTypes' : 'formedBondTypes';
+    if (current.includes(bondType)) {
+      if (current.length > 1) {
+        updateStageDeduction(currentStage.stageId, {
+          [patchKey]: current.filter((t) => t !== bondType),
+        });
+      }
     } else {
-      setter([...withoutNone, bondLabel]);
+      updateStageDeduction(currentStage.stageId, {
+        [patchKey]: [...current, bondType],
+      });
     }
   };
 
@@ -746,34 +909,79 @@ export const FreeStageScreen: React.FC = () => {
       chosenFormed.length === actualFormed.length &&
       [...chosenFormed].sort().join(',') === [...actualFormed].sort().join(',');
 
-    if (brokenMatch && formedMatch) {
+    // Validate selected chemical bond types (Covalent / Ionic / Metallic) against actual bonds
+    const checkBondTypesValid = (
+      actualLabels: string[],
+      chosenTypes: ChemicalBondType[]
+    ): boolean => {
+      if (actualLabels.length === 1 && actualLabels[0] === 'None') return true;
+      if (chosenTypes.length === 0) return false;
+      const allAccepted = new Set<ChemicalBondType>();
+      for (const lbl of actualLabels) {
+        const { accepted } = classifyChemicalBond(lbl);
+        // Each actual bond must be covered by at least one chosen bond type
+        if (!accepted.some((t) => chosenTypes.includes(t))) return false;
+        accepted.forEach((t) => allAccepted.add(t));
+      }
+      // Every chosen bond type must apply to at least one actual bond
+      return chosenTypes.every((t) => allAccepted.has(t));
+    };
+
+    const brokenTypesOk = checkBondTypesValid(actualBroken, userBrokenBondTypes);
+    const formedTypesOk = checkBondTypesValid(actualFormed, userFormedBondTypes);
+
+    if (brokenMatch && formedMatch && brokenTypesOk && formedTypesOk) {
       const successMsg =
         currentStage.processType === 'approach'
-          ? 'Correct! In a physical approach process, particles translate and align without any covalent bond cleavage or formation.'
+          ? 'Correct! In a physical approach process, particles translate and align without chemical bond cleavage or formation.'
           : currentStage.processType === 'excitation'
-          ? 'Correct! Photoexcitation / energy absorption excites molecular bonding orbitals without covalent bond breaking or forming.'
-          : 'Correct! Covalent bond cleavage and formation mechanism verified.';
-      setDeductionFeedback({
-        ok: true,
-        message: successMsg,
+          ? 'Correct! Photoexcitation / energy absorption excites molecular orbitals without chemical bond breaking or forming.'
+          : 'Correct! Chemical bond types, cleavage, and formation mechanism verified.';
+      updateStageDeduction(currentStage.stageId, {
+        feedback: { ok: true, message: successMsg },
+        solved: true,
       });
-      setSolvedStages((prev) => ({ ...prev, [currentStage.stageId]: true }));
     } else if (currentStage.processType === 'approach' || currentStage.processType === 'excitation') {
-      setDeductionFeedback({
-        ok: false,
-        message: `In this ${
-          currentStage.processType === 'approach' ? 'physical approach' : 'energy excitation'
-        } process, particles do not break or form covalent bonds. Please select "None" for both.`,
+      updateStageDeduction(currentStage.stageId, {
+        feedback: {
+          ok: false,
+          message: `In this ${
+            currentStage.processType === 'approach' ? 'physical approach' : 'energy excitation'
+          } process, particles do not break or form chemical bonds. Please select "None" for both.`,
+        },
+        solved: false,
       });
     } else if (!brokenMatch) {
-      setDeductionFeedback({
-        ok: false,
-        message: 'Broken bonds mismatch: review reactants undergoing covalent cleavage.',
+      updateStageDeduction(currentStage.stageId, {
+        feedback: {
+          ok: false,
+          message: 'Broken bonds mismatch: review reactants undergoing bond cleavage.',
+        },
+        solved: false,
+      });
+    } else if (!brokenTypesOk) {
+      updateStageDeduction(currentStage.stageId, {
+        feedback: {
+          ok: false,
+          message: 'Broken bond type mismatch: check whether the broken bond(s) are Covalent, Ionic, or Metallic.',
+        },
+        solved: false,
+      });
+    } else if (!formedMatch) {
+      updateStageDeduction(currentStage.stageId, {
+        feedback: {
+          ok: false,
+          message: 'Formed bonds mismatch: check the newly formed bonds in the products.',
+        },
+        solved: false,
       });
     } else {
-      setDeductionFeedback({
-        ok: false,
-        message: 'Formed bonds mismatch: check the newly formed bonds in the products.',
+      updateStageDeduction(currentStage.stageId, {
+        feedback: {
+          ok: false,
+          message: 'Formed bond type mismatch: check whether the formed bond(s) are Covalent, Ionic, or Metallic.',
+        },
+        solved: false,
       });
     }
   };
@@ -784,13 +992,29 @@ export const FreeStageScreen: React.FC = () => {
       currentStage.brokenBondLabels.length > 0 ? currentStage.brokenBondLabels : ['None'];
     const actualFormed =
       currentStage.formedBondLabels.length > 0 ? currentStage.formedBondLabels : ['None'];
-    setUserBrokenBonds(actualBroken);
-    setUserFormedBonds(actualFormed);
-    setDeductionFeedback({
-      ok: true,
-      message: 'Solution revealed and verified.',
+
+    const brokenTypes = Array.from(
+      new Set(
+        currentStage.brokenBondLabels.map((lbl) => classifyChemicalBond(lbl).primary)
+      )
+    );
+    const formedTypes = Array.from(
+      new Set(
+        currentStage.formedBondLabels.map((lbl) => classifyChemicalBond(lbl).primary)
+      )
+    );
+
+    updateStageDeduction(currentStage.stageId, {
+      brokenBonds: actualBroken,
+      formedBonds: actualFormed,
+      brokenBondTypes: brokenTypes.length ? brokenTypes : ['covalent'],
+      formedBondTypes: formedTypes.length ? formedTypes : ['covalent'],
+      feedback: {
+        ok: true,
+        message: 'Solution revealed and verified.',
+      },
+      solved: true,
     });
-    setSolvedStages((prev) => ({ ...prev, [currentStage.stageId]: true }));
   };
 
   const handleExportVideo = async () => {
@@ -922,6 +1146,12 @@ export const FreeStageScreen: React.FC = () => {
               {currentStage.condition === 'heat' && (
                 <span className="stage-condition-badge heat">Δ Thermal Heat</span>
               )}
+              {currentStage.solvent && (
+                <span className="stage-condition-badge solvent">
+                  <Droplets size={12} />
+                  <span>Solvent: {currentStage.solvent}</span>
+                </span>
+              )}
             </div>
             <h2>{currentStage.name}</h2>
             <p
@@ -932,7 +1162,7 @@ export const FreeStageScreen: React.FC = () => {
           </section>
 
           <section
-            className="stage"
+            className={`stage ${moveMode ? 'is-move-mode' : ''}`}
             ref={stageRef}
             aria-label="Interactive 3D Reaction Stage"
           >
@@ -946,6 +1176,21 @@ export const FreeStageScreen: React.FC = () => {
             <div id="labels" ref={labelsRef} aria-hidden="true" />
 
             <div className="stage-tools">
+              <button
+                id="free-move-mode-toggle"
+                type="button"
+                className="stage-icon-btn"
+                aria-pressed={moveMode}
+                title={
+                  moveMode
+                    ? 'Exit Move Molecules mode (back to 3D orbit)'
+                    : 'Move Molecules mode: drag any molecule to adjust its position (or hold Shift + drag)'
+                }
+                aria-label="Toggle Move Molecules mode"
+                onClick={() => setMoveMode((v) => !v)}
+              >
+                <Move size={16} />
+              </button>
               <button
                 id="free-arrows-toggle"
                 type="button"
@@ -978,6 +1223,34 @@ export const FreeStageScreen: React.FC = () => {
                 <RotateCcw size={16} />
               </button>
             </div>
+
+            {(() => {
+              const rawStage = stages.find((s) => s.id === currentStage.stageId);
+              const hasCustomOffsets = Boolean(
+                (rawStage?.reactantOffsets && Object.keys(rawStage.reactantOffsets).length > 0) ||
+                  (rawStage?.productOffsets && Object.keys(rawStage.productOffsets).length > 0)
+              );
+              if (!moveMode && !hasCustomOffsets) return null;
+              return (
+                <div className="stage-move-banner">
+                  <Move size={13} />
+                  <span>
+                    {moveMode
+                      ? 'Move Mode Active: Drag any molecule to reposition'
+                      : 'Custom molecule layout applied (Shift + drag to adjust)'}
+                  </span>
+                  {hasCustomOffsets && (
+                    <button
+                      type="button"
+                      className="stage-reset-layout-btn"
+                      onClick={() => resetStageMoleculeOffsets(currentStage.stageId)}
+                    >
+                      Reset Layout
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
             {focusedAtomId && (
               <button
@@ -1028,6 +1301,10 @@ export const FreeStageScreen: React.FC = () => {
                 <div className="help-popover-item">
                   <span className="help-key">Drag</span>
                   <span className="help-desc">Rotate 3D model</span>
+                </div>
+                <div className="help-popover-item">
+                  <span className="help-key">Shift + Drag</span>
+                  <span className="help-desc">Move molecule position</span>
                 </div>
                 <div className="help-popover-item">
                   <span className="help-key">Wheel</span>
@@ -1129,16 +1406,32 @@ export const FreeStageScreen: React.FC = () => {
               <div className="free-deduction-interactive-card">
                 <div className="free-deduction-header-row">
                   <span className="free-summary-label">Mechanism Deduction</span>
-                  {solvedStages[currentStage.stageId] && (
+                  {isCurrentStageSolved && (
                     <span className="deduction-solved-pill">Verified ✓</span>
                   )}
                 </div>
 
-                {/* Broken Covalent Bonds selection */}
+                {/* Broken Chemical Bonds selection */}
                 <div className="free-deduction-field">
-                  <span className="free-field-title">
-                    Broken Covalent Bonds:
-                  </span>
+                  <div className="free-field-header-row">
+                    <span className="free-field-title">Broken Bonds:</span>
+                    <div className="bond-type-pill-group" role="group" aria-label="Broken bond type">
+                      {BOND_TYPE_OPTIONS.map((bt) => {
+                        const active = userBrokenBondTypes.includes(bt.id);
+                        return (
+                          <button
+                            key={`broken-type-${bt.id}`}
+                            type="button"
+                            className={`bond-type-chip ${active ? `active ${bt.id}` : ''}`}
+                            onClick={() => toggleBondTypeSelection('broken', bt.id)}
+                            title={`Toggle ${bt.label} bond type for broken bonds`}
+                          >
+                            {bt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div className="bond-chip-selector">
                     {availableBondOptions.map((opt) => {
                       const isSelected =
@@ -1158,11 +1451,27 @@ export const FreeStageScreen: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Formed Covalent Bonds selection */}
+                {/* Formed Chemical Bonds selection */}
                 <div className="free-deduction-field">
-                  <span className="free-field-title">
-                    Formed Covalent Bonds:
-                  </span>
+                  <div className="free-field-header-row">
+                    <span className="free-field-title">Formed Bonds:</span>
+                    <div className="bond-type-pill-group" role="group" aria-label="Formed bond type">
+                      {BOND_TYPE_OPTIONS.map((bt) => {
+                        const active = userFormedBondTypes.includes(bt.id);
+                        return (
+                          <button
+                            key={`formed-type-${bt.id}`}
+                            type="button"
+                            className={`bond-type-chip ${active ? `active ${bt.id}` : ''}`}
+                            onClick={() => toggleBondTypeSelection('formed', bt.id)}
+                            title={`Toggle ${bt.label} bond type for formed bonds`}
+                          >
+                            {bt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div className="bond-chip-selector">
                     {availableBondOptions.map((opt) => {
                       const isSelected =
@@ -1349,7 +1658,7 @@ export const FreeStageScreen: React.FC = () => {
             </button>
             <button
               type="button"
-              className="toolbar-btn-outline stage-export-video-btn"
+              className="primary-button stage-export-video-btn"
               title="Export full reaction animation as HD video"
               aria-label="Export full reaction animation as HD video"
               disabled={exporting || compiledStages.length === 0}

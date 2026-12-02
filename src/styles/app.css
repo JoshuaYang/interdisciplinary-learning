@@ -5819,3 +5819,166 @@ kbd {
   padding: 12px 20px 16px;
   border-top: 1px solid var(--line, #e2e8f0);
 }
+
+/* Step 2 Solvent / Medium Selector & Badges */
+.solvent-config-group {
+  flex-basis: 100%;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line, #e2e8f0);
+}
+
+.solvent-config-group .config-group-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.solvent-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cond-chip-btn.active.solvent {
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.45);
+  color: #6d28d9;
+}
+
+.solvent-custom-input {
+  height: 28px;
+  min-width: 190px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line, #cbd5e1);
+  background: var(--paper, #ffffff);
+  color: var(--ink, #0f172a);
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.solvent-custom-input:focus {
+  border-color: #7c3aed;
+  box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.15);
+}
+
+.track-solvent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.1);
+  border: 1px solid rgba(124, 58, 237, 0.25);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-condition-badge.solvent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(124, 58, 237, 0.12);
+  color: #6d28d9;
+  border: 1px solid rgba(124, 58, 237, 0.28);
+}
+
+/* Step 3 Move Molecules Mode */
+.stage.is-move-mode #free-viewport {
+  cursor: grab;
+}
+
+.stage-move-banner {
+  position: absolute;
+  top: 54px;
+  left: 16px;
+  z-index: 18;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+  font-size: 12px;
+  font-weight: 600;
+  color: #1e40af;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+
+.stage-reset-layout-btn {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.stage-reset-layout-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+}
+
+/* Free Mode Step 3 Bond Type Selector (Covalent / Ionic / Metallic) */
+.free-field-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.bond-type-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bond-type-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line, #cbd5e1);
+  background: var(--paper, #ffffff);
+  color: var(--muted, #64748b);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.bond-type-chip:hover {
+  border-color: #94a3b8;
+  color: var(--ink, #0f172a);
+}
+
+.bond-type-chip.active.covalent {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.45);
+  color: #1d4ed8;
+}
+
+.bond-type-chip.active.ionic {
+  background: rgba(124, 58, 237, 0.12);
+  border-color: rgba(124, 58, 237, 0.45);
+  color: #6d28d9;
+}
+
+.bond-type-chip.active.metallic {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.45);
+  color: #b45309;
+}

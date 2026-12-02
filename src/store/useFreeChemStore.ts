@@ -226,6 +226,17 @@ function buildInitialSampleState(full = false): {
   return { molecules, stages };
 }
 
+export type FreeChemicalBondType = 'covalent' | 'ionic' | 'metallic';
+
+export interface FreeStageDeductionRecord {
+  brokenBonds: string[];
+  formedBonds: string[];
+  brokenBondTypes: FreeChemicalBondType[];
+  formedBondTypes: FreeChemicalBondType[];
+  feedback: { ok: boolean; message: string } | null;
+  solved: boolean;
+}
+
 export interface FreeChemStoreState {
   appMode: 'home' | 'guided' | 'free';
   screen: 'gate' | 'pipeline' | 'stage';
@@ -243,6 +254,7 @@ export interface FreeChemStoreState {
 
   // Step 3: 3D Stage & Playback
   compiledStages: CompiledFreeStage[];
+  stageDeductions: Record<string, FreeStageDeductionRecord>;
   stageIndex: number;
   progress: number;
   playing: boolean;
@@ -272,6 +284,15 @@ export interface FreeChemStoreState {
   renameStage: (stageId: string, name: string) => void;
   setStageProcessType: (stageId: string, processType: FreeProcessType) => void;
   setStageCondition: (stageId: string, condition: FreePhysicalCondition) => void;
+  setStageSolvent: (stageId: string, solvent: string) => void;
+  setStageMoleculeOffset: (
+    stageId: string,
+    role: 'reactants' | 'products',
+    instanceIdx: number,
+    offset: [number, number]
+  ) => void;
+  resetStageMoleculeOffsets: (stageId: string) => void;
+  updateStageDeduction: (stageId: string, patch: Partial<FreeStageDeductionRecord>) => void;
   moveStage: (index: number, delta: number) => void;
   reorderStage: (fromIndex: number, toIndex: number) => void;
   addMolToStageZone: (stageId: string, role: 'reactants' | 'products', molId: string) => void;
@@ -301,6 +322,7 @@ const FREE_STORAGE_KEY = 'chem_free_progress_v2';
 export function saveFreeProgressToStorage(state: {
   molecules?: FreeMoleculeItem[];
   stages?: FreeStageDef[];
+  stageDeductions?: Record<string, FreeStageDeductionRecord>;
   screen?: string;
   activeStageTab?: number;
 }) {
@@ -310,6 +332,8 @@ export function saveFreeProgressToStorage(state: {
     const payload = {
       molecules: state.molecules ? state.molecules.map((m) => m.doc) : existing.molecules,
       stages: state.stages !== undefined ? state.stages : existing.stages,
+      stageDeductions:
+        state.stageDeductions !== undefined ? state.stageDeductions : existing.stageDeductions,
       screen: state.screen !== undefined ? state.screen : existing.screen,
       activeStageTab: state.activeStageTab !== undefined ? state.activeStageTab : existing.activeStageTab,
       updatedAt: Date.now(),
@@ -346,6 +370,10 @@ function getInitialFreeState() {
       return {
         molecules,
         stages,
+        stageDeductions:
+          stored.stageDeductions && typeof stored.stageDeductions === 'object'
+            ? (stored.stageDeductions as Record<string, FreeStageDeductionRecord>)
+            : {},
         screen,
         activeStageTab: typeof stored.activeStageTab === 'number' ? stored.activeStageTab : 0,
       };
@@ -357,6 +385,7 @@ function getInitialFreeState() {
   return {
     molecules: sample.molecules,
     stages: sample.stages,
+    stageDeductions: {} as Record<string, FreeStageDeductionRecord>,
     screen: 'gate' as const,
     activeStageTab: 0,
   };
@@ -387,6 +416,7 @@ export const useFreeChemStore = create<FreeChemStoreState>((set, get) => ({
   selectedPoolMolId: null,
 
   compiledStages: compileFreeStages(initialSample.molecules, initialSample.stages),
+  stageDeductions: initialSample.stageDeductions,
   stageIndex: 0,
   progress: 0,
   playing: false,
@@ -633,6 +663,71 @@ export const useFreeChemStore = create<FreeChemStoreState>((set, get) => ({
           : 'Set standard physical condition',
         'info'
       );
+  },
+
+  setStageSolvent: (stageId, solvent) => {
+    const { stages, molecules } = get();
+    const trimmed = solvent.trim();
+    const nextStages = stages.map((s) =>
+      s.id === stageId ? { ...s, solvent: trimmed || undefined } : s
+    );
+    set({
+      stages: nextStages,
+      compiledStages: compileFreeStages(molecules, nextStages),
+    });
+    saveFreeProgressToStorage({ stages: nextStages });
+  },
+
+  setStageMoleculeOffset: (stageId, role, instanceIdx, offset) => {
+    const { stages, molecules } = get();
+    const key = role === 'reactants' ? 'reactantOffsets' : 'productOffsets';
+    const nextStages = stages.map((s) => {
+      if (s.id !== stageId) return s;
+      const existing = s[key] ? { ...s[key] } : {};
+      existing[instanceIdx] = [
+        Number(offset[0].toFixed(3)),
+        Number(offset[1].toFixed(3)),
+      ];
+      return { ...s, [key]: existing };
+    });
+    set({
+      stages: nextStages,
+      compiledStages: compileFreeStages(molecules, nextStages),
+    });
+    saveFreeProgressToStorage({ stages: nextStages });
+  },
+
+  resetStageMoleculeOffsets: (stageId) => {
+    const { stages, molecules } = get();
+    const nextStages = stages.map((s) =>
+      s.id === stageId
+        ? { ...s, reactantOffsets: undefined, productOffsets: undefined }
+        : s
+    );
+    set({
+      stages: nextStages,
+      compiledStages: compileFreeStages(molecules, nextStages),
+    });
+    saveFreeProgressToStorage({ stages: nextStages });
+    useChemStore.getState().showToast('Molecule positions reset to auto-layout', 'info');
+  },
+
+  updateStageDeduction: (stageId, patch) => {
+    const { stageDeductions } = get();
+    const prev: FreeStageDeductionRecord = stageDeductions[stageId] || {
+      brokenBonds: [],
+      formedBonds: [],
+      brokenBondTypes: ['covalent'],
+      formedBondTypes: ['covalent'],
+      feedback: null,
+      solved: false,
+    };
+    const nextDeductions: Record<string, FreeStageDeductionRecord> = {
+      ...stageDeductions,
+      [stageId]: { ...prev, ...patch },
+    };
+    set({ stageDeductions: nextDeductions });
+    saveFreeProgressToStorage({ stageDeductions: nextDeductions });
   },
 
   reorderStage: (fromIndex: number, toIndex: number) => {

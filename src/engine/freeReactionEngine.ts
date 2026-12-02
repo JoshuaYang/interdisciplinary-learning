@@ -1,5 +1,5 @@
 import * as core from './core';
-import { ELEMENT_MAP } from './cpkPalette';
+import { ELEMENT_MAP, getElementRadius } from './cpkPalette';
 import type { AtomDef, BondDef, MeasurementDef, MoleculeModel } from '../types/chem';
 
 export interface TopologyNode {
@@ -39,8 +39,12 @@ export interface FreeStageDef {
   name: string;
   processType?: FreeProcessType;
   condition?: FreePhysicalCondition;
+  solvent?: string; // Organic solvent / reaction medium, e.g. 'THF', 'Et2O', 'DCM'
   reactants: string[]; // array of FreeMoleculeItem.id
   products: string[];  // array of FreeMoleculeItem.id
+  /** Optional user-dragged [dx, dy] offsets per molecule instance */
+  reactantOffsets?: Record<number, [number, number]>;
+  productOffsets?: Record<number, [number, number]>;
 }
 
 export interface FreeStageAtomState {
@@ -72,6 +76,8 @@ export interface FreeStageLabelInstance {
   formula: string;
   name: string;
   atomIds: string[];
+  role?: 'reactants' | 'products';
+  instanceIdx?: number;
 }
 
 export interface CompiledFreeStage {
@@ -79,6 +85,7 @@ export interface CompiledFreeStage {
   name: string;
   processType: FreeProcessType;
   condition: FreePhysicalCondition;
+  solvent?: string;
   equationText: string;
   reactantMols: { id: string; name: string; formula: string; geometry: string }[];
   productMols: { id: string; name: string; formula: string; geometry: string }[];
@@ -1582,19 +1589,59 @@ export function buildUniversalMolecule(doc: any): MoleculeModel {
 }
 
 /**
- * Compute spatial offsets for K molecules in a stage (separated vs collision contact)
+ * Compute adaptive spatial offsets for K molecules based on actual 3D atomic bounding boxes
+ * so long molecules (e.g. Grignard reagents, ZnBr2, alkane chains) never overlap by default.
  */
-function computeInstanceOffsets(
-  count: number,
-  mode: 'separated' | 'contact'
+function computeAdaptiveOffsets(
+  items: FreeMoleculeItem[],
+  mode: 'separated' | 'contact',
+  rotations?: [number, number, number][],
+  userOffsets?: Record<number, [number, number]>
 ): [number, number, number][] {
+  const count = items.length;
   if (count <= 0) return [];
-  if (count === 1) return [[0, 0, 0]];
-  const stepX = mode === 'separated' ? 3.8 : 1.75;
-  const startX = -((count - 1) * stepX) / 2;
-  return Array.from({ length: count }, (_, i) => {
-    const yOffset = count > 2 ? (i % 2 === 0 ? 0.35 : -0.35) : 0;
-    return [startX + i * stepX, yOffset, 0];
+
+  const gap = mode === 'separated' ? 1.55 : 0.45;
+  const bounds = items.map((item, idx) => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    const rot = rotations?.[idx];
+    for (const a of item.mol.atoms) {
+      const pos = rot ? core.rotate(a.position, rot) : a.position;
+      const r = getElementRadius(a.element);
+      if (pos[0] - r < minX) minX = pos[0] - r;
+      if (pos[0] + r > maxX) maxX = pos[0] + r;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+      minX = -0.6;
+      maxX = 0.6;
+    }
+    return { minX, maxX };
+  });
+
+  const centersX: number[] = [];
+  let cursorRight = 0;
+
+  for (let i = 0; i < count; i++) {
+    if (i === 0) {
+      centersX.push(0);
+      cursorRight = bounds[0].maxX;
+    } else {
+      const cx = cursorRight + gap - bounds[i].minX;
+      centersX.push(cx);
+      cursorRight = cx + bounds[i].maxX;
+    }
+  }
+
+  // Center the entire group horizontally around x = 0
+  const totalMinX = centersX[0] + bounds[0].minX;
+  const totalMaxX = centersX[count - 1] + bounds[count - 1].maxX;
+  const shiftX = -(totalMinX + totalMaxX) / 2;
+
+  return centersX.map((cx, i) => {
+    const baseY = count > 2 ? (i % 2 === 0 ? 0.35 : -0.35) : 0;
+    const uOff = userOffsets?.[i];
+    return [cx + shiftX + (uOff ? uOff[0] : 0), baseY + (uOff ? uOff[1] : 0), 0];
   });
 }
 
@@ -1611,15 +1658,29 @@ export function compileFreeStages(
     const processType: FreeProcessType = stage.processType || 'reaction';
     const condition: FreePhysicalCondition =
       stage.condition || (processType === 'excitation' ? 'uv' : 'none');
+    const solvent = stage.solvent?.trim() || undefined;
 
     const rItems = stage.reactants.map((id) => molMap.get(id)).filter(Boolean) as FreeMoleculeItem[];
     const pItems = stage.products.map((id) => molMap.get(id)).filter(Boolean) as FreeMoleculeItem[];
 
     // Physical Process 1: Spatial Approach & Alignment (No bond breaking or formation)
     if (processType === 'approach') {
-      const allItems: { item: FreeMoleculeItem; isTarget: boolean; roleIdx: number }[] = [];
-      rItems.forEach((item, i) => allItems.push({ item, isTarget: false, roleIdx: i }));
-      pItems.forEach((item, i) => allItems.push({ item, isTarget: true, roleIdx: i }));
+      const allItems: { item: FreeMoleculeItem; role: 'reactants' | 'products'; roleIdx: number }[] = [];
+      rItems.forEach((item, i) => allItems.push({ item, role: 'reactants', roleIdx: i }));
+      pItems.forEach((item, i) => allItems.push({ item, role: 'products', roleIdx: i }));
+
+      const combinedMols = allItems.map((x) => x.item);
+      const combinedUserOffsets: Record<number, [number, number]> = {};
+      allItems.forEach((entry, idx) => {
+        const uOff =
+          entry.role === 'reactants'
+            ? stage.reactantOffsets?.[entry.roleIdx]
+            : stage.productOffsets?.[entry.roleIdx];
+        if (uOff) combinedUserOffsets[idx] = uOff;
+      });
+
+      const startOffsets = computeAdaptiveOffsets(combinedMols, 'separated', undefined, combinedUserOffsets);
+      const endOffsets = computeAdaptiveOffsets(combinedMols, 'contact');
 
       const atoms: Record<string, FreeStageAtomState> = {};
       const bonds: Record<string, FreeStageBondState> = {};
@@ -1628,10 +1689,10 @@ export function compileFreeStages(
 
       let atomCounter = 1;
 
-      allItems.forEach(({ item, isTarget, roleIdx }) => {
-        const startX = isTarget ? 2.4 + roleIdx * 1.5 : -2.6 - roleIdx * 1.5;
-        const endX = isTarget ? 0.85 + roleIdx * 1.0 : -0.85 - roleIdx * 1.0;
-        const yOffset = 0.45;
+      allItems.forEach(({ item, role, roleIdx }, allIdx) => {
+        const sOff = startOffsets[allIdx];
+        const eOff = endOffsets[allIdx];
+        const yBase = 0.25;
 
         const instAtomIds: string[] = [];
         const localToGlobal = new Map<string, string>();
@@ -1642,14 +1703,14 @@ export function compileFreeStages(
           localToGlobal.set(a.id, uId);
 
           const startPos: [number, number, number] = [
-            a.position[0] + startX,
-            a.position[1] + yOffset,
-            a.position[2],
+            a.position[0] + sOff[0],
+            a.position[1] + sOff[1] + yBase,
+            a.position[2] + sOff[2],
           ];
           const endPos: [number, number, number] = [
-            a.position[0] + endX,
-            a.position[1] + yOffset,
-            a.position[2],
+            a.position[0] + eOff[0],
+            a.position[1] + eOff[1] + yBase,
+            a.position[2] + eOff[2],
           ];
           const midPos: [number, number, number] = [
             (startPos[0] + endPos[0]) / 2,
@@ -1668,8 +1729,8 @@ export function compileFreeStages(
             endRadical: a.radical,
             startOpacity: 1,
             endOpacity: 1,
-            reactantInstanceIdx: roleIdx,
-            productInstanceIdx: roleIdx,
+            reactantInstanceIdx: role === 'reactants' ? roleIdx : null,
+            productInstanceIdx: role === 'products' ? roleIdx : null,
           };
         });
 
@@ -1695,6 +1756,8 @@ export function compileFreeStages(
           formula: item.mol.formula,
           name: item.mol.name,
           atomIds: instAtomIds,
+          role,
+          instanceIdx: roleIdx,
         };
         reactantLabels.push(labelInstance);
         productLabels.push(labelInstance);
@@ -1711,6 +1774,7 @@ export function compileFreeStages(
         name: stage.name || `Stage ${sIdx + 1}`,
         processType,
         condition,
+        solvent,
         equationText,
         reactantMols: rItems.map((m) => ({
           id: m.id,
@@ -1737,13 +1801,15 @@ export function compileFreeStages(
     // Physical Process 2: Photoexcitation / Thermal Activation
     if (processType === 'excitation') {
       const activeItems = rItems.length ? rItems : pItems;
+      const activeRole: 'reactants' | 'products' = rItems.length ? 'reactants' : 'products';
+      const activeUserOffsets = rItems.length ? stage.reactantOffsets : stage.productOffsets;
       const atoms: Record<string, FreeStageAtomState> = {};
       const bonds: Record<string, FreeStageBondState> = {};
       const reactantLabels: FreeStageLabelInstance[] = [];
       const productLabels: FreeStageLabelInstance[] = [];
 
       let atomCounter = 1;
-      const offsets = computeInstanceOffsets(activeItems.length, 'separated');
+      const offsets = computeAdaptiveOffsets(activeItems, 'separated', undefined, activeUserOffsets);
 
       activeItems.forEach((item, instIdx) => {
         const offset = offsets[instIdx];
@@ -1799,6 +1865,8 @@ export function compileFreeStages(
           formula: item.mol.formula,
           name: item.mol.name,
           atomIds: instAtomIds,
+          role: activeRole,
+          instanceIdx: instIdx,
         };
         reactantLabels.push(labelInstance);
         productLabels.push(labelInstance);
@@ -1813,6 +1881,7 @@ export function compileFreeStages(
         name: stage.name || `Stage ${sIdx + 1}`,
         processType,
         condition,
+        solvent,
         equationText,
         reactantMols: activeItems.map((m) => ({
           id: m.id,
@@ -1836,12 +1905,7 @@ export function compileFreeStages(
       };
     }
 
-    const rSepOffsets = computeInstanceOffsets(rItems.length, 'separated');
-    const rContactOffsets =
-      rItems.length <= 1 ? computeInstanceOffsets(rItems.length, 'separated') : computeInstanceOffsets(rItems.length, 'contact');
-    const pContactOffsets =
-      pItems.length <= 1 ? computeInstanceOffsets(pItems.length, 'separated') : computeInstanceOffsets(pItems.length, 'contact');
-    const pSepOffsets = computeInstanceOffsets(pItems.length, 'separated');
+    const rBaseOffsets = computeAdaptiveOffsets(rItems, 'separated');
 
     interface InstanceAtom {
       globalId: string;
@@ -1965,7 +2029,7 @@ export function compileFreeStages(
       });
       if (transferring && (Math.hypot(...transferring.localPos) > 0.2)) {
         // Point towards +X if inst is on the left, or -X if inst is on the right
-        const targetSign = rSepOffsets[instIdx][0] <= 0 ? 1 : -1;
+        const targetSign = rBaseOffsets[instIdx][0] <= 0 ? 1 : -1;
         const [lx, , lz] = transferring.localPos;
         const currentYaw = Math.atan2(lx, lz);
         const desiredYaw = targetSign > 0 ? Math.PI / 2 : -Math.PI / 2;
@@ -1973,6 +2037,17 @@ export function compileFreeStages(
         rRotations[instIdx] = [0, degY, 0];
       }
     });
+
+    const rSepOffsets = computeAdaptiveOffsets(rItems, 'separated', rRotations, stage.reactantOffsets);
+    const rContactOffsets =
+      rItems.length <= 1
+        ? computeAdaptiveOffsets(rItems, 'separated', rRotations)
+        : computeAdaptiveOffsets(rItems, 'contact', rRotations);
+    const pContactOffsets =
+      pItems.length <= 1
+        ? computeAdaptiveOffsets(pItems, 'separated')
+        : computeAdaptiveOffsets(pItems, 'contact');
+    const pSepOffsets = computeAdaptiveOffsets(pItems, 'separated', undefined, stage.productOffsets);
 
     const atoms: Record<string, FreeStageAtomState> = {};
     const pGlobalToUnifiedId = new Map<string, string>();
@@ -2109,6 +2184,8 @@ export function compileFreeStages(
         .filter((a) => a.instanceIdx === instIdx)
         .map((a) => rGlobalToUnifiedId.get(a.globalId)!)
         .filter(Boolean),
+      role: 'reactants',
+      instanceIdx: instIdx,
     }));
 
     const productLabels: FreeStageLabelInstance[] = pItems.map((item, instIdx) => ({
@@ -2119,6 +2196,8 @@ export function compileFreeStages(
         .filter((a) => a.instanceIdx === instIdx)
         .map((a) => pGlobalToUnifiedId.get(a.globalId)!)
         .filter(Boolean),
+      role: 'products',
+      instanceIdx: instIdx,
     }));
 
     const lhs = rItems.length ? rItems.map((m) => m.mol.formula).join(' + ') : '(No Reactants)';
@@ -2129,6 +2208,7 @@ export function compileFreeStages(
       name: stage.name || `Stage ${sIdx + 1}`,
       processType,
       condition,
+      solvent,
       equationText: `${lhs} ➔ ${rhs}`,
       reactantMols: rItems.map((m) => ({
         id: m.id,

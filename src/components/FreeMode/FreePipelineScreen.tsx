@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Atom,
+  Droplets,
   Edit3,
   Flame,
   GripVertical,
@@ -201,6 +202,7 @@ export const FreePipelineScreen: React.FC = () => {
   const renameStage = useFreeChemStore((s) => s.renameStage);
   const setStageProcessType = useFreeChemStore((s) => s.setStageProcessType);
   const setStageCondition = useFreeChemStore((s) => s.setStageCondition);
+  const setStageSolvent = useFreeChemStore((s) => s.setStageSolvent);
   const reorderStage = useFreeChemStore((s) => s.reorderStage);
   const addMolToStageZone = useFreeChemStore((s) => s.addMolToStageZone);
   const clearCurrentStageZones = useFreeChemStore((s) => s.clearCurrentStageZones);
@@ -562,6 +564,49 @@ export const FreePipelineScreen: React.FC = () => {
                       </button>
                     </div>
                   </div>
+
+                  <div className="config-group solvent-config-group">
+                    <span className="config-group-label">
+                      <Droplets size={13} />
+                      <span>Solvent / Medium:</span>
+                    </span>
+                    <div className="solvent-chips-row">
+                      {[
+                        { value: '', label: 'None' },
+                        { value: 'THF', label: 'THF' },
+                        { value: 'Et2O', label: 'Et₂O' },
+                        { value: 'DCM', label: 'CH₂Cl₂' },
+                        { value: 'Toluene', label: 'Toluene' },
+                        { value: 'EtOH', label: 'EtOH' },
+                        { value: 'H2O', label: 'H₂O' },
+                      ].map((opt) => {
+                        const isActive = (currentStage.solvent || '') === opt.value;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            className={`cond-chip-btn ${isActive ? 'active solvent' : ''}`}
+                            onClick={() => setStageSolvent(currentStage.id, opt.value)}
+                            title={
+                              opt.value
+                                ? `Set reaction solvent / medium to ${opt.value}`
+                                : 'No solvent specified'
+                            }
+                          >
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                      <input
+                        type="text"
+                        className="solvent-custom-input"
+                        value={currentStage.solvent || ''}
+                        placeholder="Custom (e.g. Dry THF, CCl4)…"
+                        aria-label="Custom solvent or reaction medium"
+                        onChange={(e) => setStageSolvent(currentStage.id, e.target.value)}
+                      />
+                    </div>
+                  </div>
                 </div>
 
                 {/* Integrated Reaction Chamber Tunnel */}
@@ -602,6 +647,12 @@ export const FreePipelineScreen: React.FC = () => {
                         <ArrowRight size={20} />
                       )}
                     </div>
+                    {currentStage.solvent && (
+                      <span className="track-solvent-pill" title={`Reaction solvent: ${currentStage.solvent}`}>
+                        <Droplets size={11} />
+                        <span>{currentStage.solvent}</span>
+                      </span>
+                    )}
                     {currentStage.processType && currentStage.processType !== 'reaction' && (
                       <span className="physical-no-bond-hint">No Bond Cleavage</span>
                     )}
