@@ -119,7 +119,7 @@ export const FreeStageScreen: React.FC = () => {
 
   const [showArrows, setShowArrows] = useState(true);
   const [showVdwShell, setShowVdwShell] = useState(false);
-  const [moveMode, setMoveMode] = useState(false);
+  const [moveMode, setMoveMode] = useState(true);
   const [focusedAtomId, setFocusedAtomId] = useState<string | null>(null);
 
   // Video export state
@@ -146,7 +146,7 @@ export const FreeStageScreen: React.FC = () => {
 
   const showArrowsRef = useRef(true);
   const showVdwShellRef = useRef(false);
-  const moveModeRef = useRef(false);
+  const moveModeRef = useRef(true);
   const focusedAtomIdRef = useRef<string | null>(null);
 
   useEffect(() => {
