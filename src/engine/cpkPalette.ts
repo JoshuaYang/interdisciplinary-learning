@@ -272,27 +272,48 @@ export function getElementRadius(element: string): number {
 
 const textureCache = new Map<string, THREE.CanvasTexture>();
 
-export function getElementSpriteTexture(element: string, charge = 0): THREE.CanvasTexture {
-  const cacheKey = charge ? `${element}:${charge}` : element;
+export function getElementSpriteTexture(
+  element: string,
+  charge = 0,
+  indexText?: string
+): THREE.CanvasTexture {
+  const cacheKey = `${element}:${charge}:${indexText || ''}`;
   if (textureCache.has(cacheKey)) return textureCache.get(cacheKey)!;
   const c = document.createElement('canvas');
   c.width = 128;
   c.height = 128;
   const ctx = c.getContext('2d')!;
-  ctx.font = '600 60px -apple-system, BlinkMacSystemFont, "Inter", Arial, sans-serif';
+  const isLight = ['H', 'He', 'Be', 'B', 'Ne'].includes(element);
+  const textColor = isLight ? '#334155' : '#ffffff';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const isLight = ['H', 'He', 'Be', 'B', 'Ne'].includes(element);
-  ctx.fillStyle = isLight ? '#334155' : '#ffffff';
-  
-  if (charge !== 0) {
-    // Offset slightly left to make room for superscript charge
+
+  if (indexText) {
+    // Draw element symbol slightly left + numeric index subscript (e.g. C1, C2, Br1)
+    ctx.font = '700 54px -apple-system, BlinkMacSystemFont, "Inter", Arial, sans-serif';
+    ctx.fillStyle = textColor;
+    ctx.fillText(element, 50, 62);
+    ctx.font = '700 34px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = isLight ? '#0369a1' : '#fde047';
+    ctx.fillText(indexText, 94, 82);
+  } else if (charge !== 0) {
+    ctx.font = '600 60px -apple-system, BlinkMacSystemFont, "Inter", Arial, sans-serif';
+    ctx.fillStyle = textColor;
     ctx.fillText(element, 54, 66);
     ctx.font = '700 36px -apple-system, BlinkMacSystemFont, "Inter", Arial, sans-serif';
     ctx.fillStyle = charge > 0 ? '#ef4444' : '#0284c7';
-    const chargeText = charge > 0 ? (charge === 1 ? '+' : `${charge}+`) : (charge === -1 ? '−' : `${Math.abs(charge)}−`);
+    const chargeText =
+      charge > 0
+        ? charge === 1
+          ? '+'
+          : `${charge}+`
+        : charge === -1
+        ? '−'
+        : `${Math.abs(charge)}−`;
     ctx.fillText(chargeText, 98, 48);
   } else {
+    ctx.font = '600 60px -apple-system, BlinkMacSystemFont, "Inter", Arial, sans-serif';
+    ctx.fillStyle = textColor;
     ctx.fillText(element, 64, 66);
   }
 

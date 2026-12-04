@@ -25,6 +25,7 @@ export interface VideoExportOptions {
   zoom?: number;
   showArrows?: boolean;
   showVdwShell?: boolean;
+  showAtomIndices?: boolean;
   signal?: AbortSignal;
   onProgress?: (info: VideoExportProgress) => void;
 }
@@ -178,7 +179,8 @@ function createStageSceneRig(
   rotation: { x: number; y: number },
   zoom: number,
   showArrows: boolean,
-  showVdwShell: boolean
+  showVdwShell: boolean,
+  showAtomIndices: boolean
 ): StageSceneRig {
   const scene = new THREE.Scene();
   const aspect = width / height;
@@ -219,7 +221,7 @@ function createStageSceneRig(
       element: string;
     }
   >();
-  const bonds = new Map<string, THREE.Mesh[]>();
+  const bonds = new Map<string, THREE.Mesh[][]>();
 
   const mechArrows = new CurvedMechanismArrows();
   root.add(mechArrows.group);
@@ -236,9 +238,14 @@ function createStageSceneRig(
     mesh.scale.setScalar(r);
     mesh.castShadow = true;
 
+    const idxNum =
+      showAtomIndices && a.element !== 'H' && a.displayLabel
+        ? a.displayLabel.replace(/^[A-Za-z]+/, '')
+        : undefined;
+
     const label = new THREE.Sprite(
       new THREE.SpriteMaterial({
-        map: getElementSpriteTexture(a.element),
+        map: getElementSpriteTexture(a.element, 0, idxNum),
         transparent: true,
         depthTest: true,
         depthWrite: false,
@@ -274,22 +281,27 @@ function createStageSceneRig(
   root.add(cleavageFX.group);
 
   for (const [k, b] of Object.entries(stage.bonds)) {
-    const pair = b.atoms.map(
-      (id) =>
-        new THREE.Mesh(
-          cylinderGeo,
-          new THREE.MeshStandardMaterial({
-            color: new THREE.Color(getElementColor(stage.atoms[id].element)),
-            roughness: 0.5,
-            transparent: true,
-          })
-        )
-    );
-    pair.forEach((m) => {
-      m.castShadow = true;
-      root.add(m);
-    });
-    bonds.set(k, pair);
+    const maxOrd = Math.max(1, b.startOrder || 0, b.endOrder || 0, b.order || 1);
+    const strands: THREE.Mesh[][] = [];
+    for (let s = 0; s < maxOrd; s++) {
+      const pair = b.atoms.map(
+        (id) =>
+          new THREE.Mesh(
+            cylinderGeo,
+            new THREE.MeshStandardMaterial({
+              color: new THREE.Color(getElementColor(stage.atoms[id].element)),
+              roughness: 0.5,
+              transparent: true,
+            })
+          )
+      );
+      pair.forEach((m) => {
+        m.castShadow = true;
+        root.add(m);
+      });
+      strands.push(pair);
+    }
+    bonds.set(k, strands);
   }
 
   const worldToScreen = (position: [number, number, number]) => {
@@ -364,55 +376,84 @@ function createStageSceneRig(
     let activeCleavage: ActiveBondCleavage | null = null;
     let minTsDelta = Infinity;
 
-    for (const [k, pair] of bonds) {
+    for (const [k, strands] of bonds) {
       const b = state.bonds[k];
       if (!b || b.weight < 0.01 || b.opacity < 0.02) {
-        pair.forEach((m) => (m.visible = false));
+        strands.forEach((pair) => pair.forEach((m) => (m.visible = false)));
         continue;
       }
       const a = new THREE.Vector3(...state.atoms[b.atoms[0]].position);
       const z = new THREE.Vector3(...state.atoms[b.atoms[1]].position);
       const direction = z.clone().sub(a);
       const len = direction.length();
-      const dirNorm = direction.clone().normalize();
-
-      const isTransitionBond = b.weight > 0.01 && b.weight < 0.94;
-      const normalHalf = len / 2;
-      const gapFactor = isTransitionBond ? Math.pow(1 - b.weight, 1.4) : 0;
-      const stubLen = Math.max(0.04, normalHalf * (1 - gapFactor * 0.72));
-
-      if (isTransitionBond) {
-        const delta = Math.abs(b.weight - 0.5);
-        if (delta < minTsDelta) {
-          minTsDelta = delta;
-          activeCleavage = { id: k, posA: a, posB: z, weight: b.weight };
-        }
+      if (len < 1e-4) {
+        strands.forEach((pair) => pair.forEach((m) => (m.visible = false)));
+        continue;
       }
+      const dirNorm = direction.clone().normalize();
+      const refAxis = Math.abs(dirNorm.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+      const perp = dirNorm.clone().cross(refAxis).normalize();
 
-      pair.forEach((m, i) => {
-        m.visible = true;
-        const centerDist = i === 0 ? stubLen / 2 : len - stubLen / 2;
-        const stubCenter = a.clone().addScaledVector(dirNorm, centerDist);
-        m.position.copy(stubCenter);
-        m.quaternion.setFromUnitVectors(axis, dirNorm);
+      const strandWeights = b.strandWeights && b.strandWeights.length ? b.strandWeights : [b.weight];
+      const totalStrands = strands.length;
+      const baseRadius = totalStrands === 1 ? 0.066 : totalStrands === 2 ? 0.048 : 0.04;
+      const offsets =
+        totalStrands === 1
+          ? [0]
+          : totalStrands === 2
+          ? [-0.088, 0.088]
+          : [-0.125, 0, 0.125];
 
-        const neckFactor = isTransitionBond ? 1 - 0.32 * Math.sin(b.weight * Math.PI) : 1;
-        const bondRadius = 0.066 * neckFactor;
-        m.scale.set(bondRadius, stubLen, bondRadius);
-
-        const mat = m.material as THREE.MeshStandardMaterial;
-        mat.opacity = b.weight * b.opacity;
-        mat.depthWrite = mat.opacity > 0.8;
-        m.castShadow = mat.opacity > 0.8;
-
-        if (isTransitionBond) {
-          const glowFactor = Math.sin(b.weight * Math.PI);
-          mat.emissive.setHex(b.weight > 0.5 ? 0xf59e0b : 0x38bdf8);
-          mat.emissiveIntensity = glowFactor * 1.5;
-        } else {
-          mat.emissive.setHex(0x000000);
-          mat.emissiveIntensity = 0;
+      strands.forEach((pair, sIdx) => {
+        const w = strandWeights[sIdx] ?? b.weight;
+        if (w < 0.01) {
+          pair.forEach((m) => (m.visible = false));
+          return;
         }
+        const isTransitionStrand = w > 0.01 && w < 0.94;
+        const normalHalf = len / 2;
+        const gapFactor = isTransitionStrand ? Math.pow(1 - w, 1.4) : 0;
+        const stubLen = Math.max(0.04, normalHalf * (1 - gapFactor * 0.72));
+        const latShift = perp.clone().multiplyScalar(offsets[sIdx] || 0);
+
+        if (isTransitionStrand) {
+          const delta = Math.abs(w - 0.5);
+          if (delta < minTsDelta) {
+            minTsDelta = delta;
+            activeCleavage = {
+              id: `${k}_s${sIdx}`,
+              posA: a.clone().add(latShift),
+              posB: z.clone().add(latShift),
+              weight: w,
+            };
+          }
+        }
+
+        pair.forEach((m, i) => {
+          m.visible = true;
+          const centerDist = i === 0 ? stubLen / 2 : len - stubLen / 2;
+          const stubCenter = a.clone().addScaledVector(dirNorm, centerDist).add(latShift);
+          m.position.copy(stubCenter);
+          m.quaternion.setFromUnitVectors(axis, dirNorm);
+
+          const neckFactor = isTransitionStrand ? 1 - 0.32 * Math.sin(w * Math.PI) : 1;
+          const bondRadius = baseRadius * neckFactor;
+          m.scale.set(bondRadius, stubLen, bondRadius);
+
+          const mat = m.material as THREE.MeshStandardMaterial;
+          mat.opacity = w * b.opacity;
+          mat.depthWrite = mat.opacity > 0.8;
+          m.castShadow = mat.opacity > 0.8;
+
+          if (isTransitionStrand) {
+            const glowFactor = Math.sin(w * Math.PI);
+            mat.emissive.setHex(w > 0.5 ? 0xf59e0b : 0x38bdf8);
+            mat.emissiveIntensity = glowFactor * 1.5;
+          } else {
+            mat.emissive.setHex(0x000000);
+            mat.emissiveIntensity = 0;
+          }
+        });
       });
     }
 
@@ -426,9 +467,10 @@ function createStageSceneRig(
       let arrowIdx = 0;
 
       for (const [k, b] of Object.entries(state.bonds)) {
+        const sw = b.strandWeights && b.strandWeights.length ? b.strandWeights : [b.weight];
+        const hasActiveStrand = sw.some((w) => w > 0.02 && w < 0.95);
         if (
-          b.weight > 0.02 &&
-          b.weight < 0.95 &&
+          hasActiveStrand &&
           state.atoms[b.atoms[0]] &&
           state.atoms[b.atoms[1]]
         ) {
@@ -489,8 +531,8 @@ function createStageSceneRig(
       (m.dot.material as THREE.Material).dispose();
       (m.vdwShell.material as THREE.Material).dispose();
     });
-    bonds.forEach((pair) => {
-      pair.forEach((m) => (m.material as THREE.Material).dispose());
+    bonds.forEach((strands) => {
+      strands.forEach((pair) => pair.forEach((m) => (m.material as THREE.Material).dispose()));
     });
   };
 
@@ -791,7 +833,7 @@ async function findSupportedAvcConfig(
  */
 async function exportWithWebCodecs(
   options: Required<
-    Pick<VideoExportOptions, 'stages' | 'speed' | 'width' | 'height' | 'fps' | 'rotation' | 'zoom' | 'showArrows' | 'showVdwShell'>
+    Pick<VideoExportOptions, 'stages' | 'speed' | 'width' | 'height' | 'fps' | 'rotation' | 'zoom' | 'showArrows' | 'showVdwShell' | 'showAtomIndices'>
   >,
   encoderConfig: VideoEncoderConfig,
   webglRenderer: THREE.WebGLRenderer,
@@ -800,7 +842,7 @@ async function exportWithWebCodecs(
   signal?: AbortSignal,
   onProgress?: (info: VideoExportProgress) => void
 ): Promise<VideoExportResult> {
-  const { stages, speed, width, height, fps, rotation, zoom, showArrows, showVdwShell } = options;
+  const { stages, speed, width, height, fps, rotation, zoom, showArrows, showVdwShell, showAtomIndices } = options;
 
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
@@ -847,7 +889,8 @@ async function exportWithWebCodecs(
         rotation,
         zoom,
         showArrows,
-        showVdwShell
+        showVdwShell,
+        showAtomIndices
       );
 
       try {
@@ -963,7 +1006,7 @@ async function exportWithWebCodecs(
  */
 async function exportWithMediaRecorder(
   options: Required<
-    Pick<VideoExportOptions, 'stages' | 'speed' | 'width' | 'height' | 'fps' | 'rotation' | 'zoom' | 'showArrows' | 'showVdwShell'>
+    Pick<VideoExportOptions, 'stages' | 'speed' | 'width' | 'height' | 'fps' | 'rotation' | 'zoom' | 'showArrows' | 'showVdwShell' | 'showAtomIndices'>
   >,
   webglRenderer: THREE.WebGLRenderer,
   compositeCanvas: HTMLCanvasElement,
@@ -971,7 +1014,7 @@ async function exportWithMediaRecorder(
   signal?: AbortSignal,
   onProgress?: (info: VideoExportProgress) => void
 ): Promise<VideoExportResult> {
-  const { stages, speed, width, height, fps, rotation, zoom, showArrows, showVdwShell } = options;
+  const { stages, speed, width, height, fps, rotation, zoom, showArrows, showVdwShell, showAtomIndices } = options;
 
   if (typeof MediaRecorder === 'undefined' || !compositeCanvas.captureStream) {
     throw new Error('This browser does not support video recording APIs.');
@@ -1030,7 +1073,8 @@ async function exportWithMediaRecorder(
         rotation,
         zoom,
         showArrows,
-        showVdwShell
+        showVdwShell,
+        showAtomIndices
       );
 
       try {
@@ -1147,6 +1191,7 @@ export async function exportFreeStagesVideo(
   const zoom = options.zoom ?? 1;
   const showArrows = options.showArrows ?? true;
   const showVdwShell = options.showVdwShell ?? false;
+  const showAtomIndices = options.showAtomIndices ?? false;
 
   const normalized = {
     stages: options.stages,
@@ -1158,6 +1203,7 @@ export async function exportFreeStagesVideo(
     zoom,
     showArrows,
     showVdwShell,
+    showAtomIndices,
   };
 
   // Dedicated offscreen WebGLRenderer (preserveDrawingBuffer: true for safe 2D drawImage)

@@ -291,6 +291,16 @@ export interface FreeChemStoreState {
     instanceIdx: number,
     offset: [number, number]
   ) => void;
+  setStageMoleculeRotation: (
+    stageId: string,
+    role: 'reactants' | 'products',
+    instanceIdx: number,
+    angleDeg: number
+  ) => void;
+  setStageAtomMapping: (
+    stageId: string,
+    mapping: Record<string, string> | undefined
+  ) => void;
   resetStageMoleculeOffsets: (stageId: string) => void;
   updateStageDeduction: (stageId: string, patch: Partial<FreeStageDeductionRecord>) => void;
   moveStage: (index: number, delta: number) => void;
@@ -697,11 +707,48 @@ export const useFreeChemStore = create<FreeChemStoreState>((set, get) => ({
     saveFreeProgressToStorage({ stages: nextStages });
   },
 
+  setStageMoleculeRotation: (stageId, role, instanceIdx, angleDeg) => {
+    const { stages, molecules } = get();
+    const key = role === 'reactants' ? 'reactantRotations' : 'productRotations';
+    const normalized = ((angleDeg % 360) + 360) % 360;
+    const nextStages = stages.map((s) => {
+      if (s.id !== stageId) return s;
+      const existing = s[key] ? { ...s[key] } : {};
+      existing[instanceIdx] = Number(normalized.toFixed(1));
+      return { ...s, [key]: existing };
+    });
+    set({
+      stages: nextStages,
+      compiledStages: compileFreeStages(molecules, nextStages),
+    });
+    saveFreeProgressToStorage({ stages: nextStages });
+  },
+
+  setStageAtomMapping: (stageId, mapping) => {
+    const { stages, molecules } = get();
+    const cleaned =
+      mapping && Object.keys(mapping).length > 0 ? { ...mapping } : undefined;
+    const nextStages = stages.map((s) =>
+      s.id === stageId ? { ...s, atomMapping: cleaned } : s
+    );
+    set({
+      stages: nextStages,
+      compiledStages: compileFreeStages(molecules, nextStages),
+    });
+    saveFreeProgressToStorage({ stages: nextStages });
+  },
+
   resetStageMoleculeOffsets: (stageId) => {
     const { stages, molecules } = get();
     const nextStages = stages.map((s) =>
       s.id === stageId
-        ? { ...s, reactantOffsets: undefined, productOffsets: undefined }
+        ? {
+            ...s,
+            reactantOffsets: undefined,
+            productOffsets: undefined,
+            reactantRotations: undefined,
+            productRotations: undefined,
+          }
         : s
     );
     set({
@@ -709,7 +756,7 @@ export const useFreeChemStore = create<FreeChemStoreState>((set, get) => ({
       compiledStages: compileFreeStages(molecules, nextStages),
     });
     saveFreeProgressToStorage({ stages: nextStages });
-    useChemStore.getState().showToast('Molecule positions reset to auto-layout', 'info');
+    useChemStore.getState().showToast('Molecule positions & rotations reset to auto-layout', 'info');
   },
 
   updateStageDeduction: (stageId, patch) => {

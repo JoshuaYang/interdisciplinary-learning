@@ -579,4 +579,148 @@ describe('Chem Engine & Deduction Suite', () => {
     expect(s2.formedBondLabels).toEqual([]);
     expect(s2.equationText).toContain('Photoexcitation');
   });
+
+  it('preserves cyclohexene ring scaffold via MCS mapping and cleaves only the C=C pi-bond (2 -> 1)', () => {
+    // Reactant 1: Cyclohexene (C1=C2 double bond, C3..C6 are CH2)
+    const cyclohexeneDoc = {
+      name: 'Cyclohexene',
+      formula: 'C6H10',
+      nodes: [
+        { id: 'c1', element: 'C', radical: 0 },
+        { id: 'c2', element: 'C', radical: 0 },
+        { id: 'c3', element: 'C', radical: 0 },
+        { id: 'c4', element: 'C', radical: 0 },
+        { id: 'c5', element: 'C', radical: 0 },
+        { id: 'c6', element: 'C', radical: 0 },
+        { id: 'h1', element: 'H', radical: 0 },
+        { id: 'h2', element: 'H', radical: 0 },
+        { id: 'h3a', element: 'H', radical: 0 },
+        { id: 'h3b', element: 'H', radical: 0 },
+        { id: 'h4a', element: 'H', radical: 0 },
+        { id: 'h4b', element: 'H', radical: 0 },
+        { id: 'h5a', element: 'H', radical: 0 },
+        { id: 'h5b', element: 'H', radical: 0 },
+        { id: 'h6a', element: 'H', radical: 0 },
+        { id: 'h6b', element: 'H', radical: 0 },
+      ],
+      bonds: [
+        { id: 'b12', from: 'c1', to: 'c2', order: 2 },
+        { id: 'b23', from: 'c2', to: 'c3', order: 1 },
+        { id: 'b34', from: 'c3', to: 'c4', order: 1 },
+        { id: 'b45', from: 'c4', to: 'c5', order: 1 },
+        { id: 'b56', from: 'c5', to: 'c6', order: 1 },
+        { id: 'b61', from: 'c6', to: 'c1', order: 1 },
+        { id: 'bh1', from: 'c1', to: 'h1', order: 1 },
+        { id: 'bh2', from: 'c2', to: 'h2', order: 1 },
+        { id: 'bh3a', from: 'c3', to: 'h3a', order: 1 },
+        { id: 'bh3b', from: 'c3', to: 'h3b', order: 1 },
+        { id: 'bh4a', from: 'c4', to: 'h4a', order: 1 },
+        { id: 'bh4b', from: 'c4', to: 'h4b', order: 1 },
+        { id: 'bh5a', from: 'c5', to: 'h5a', order: 1 },
+        { id: 'bh5b', from: 'c5', to: 'h5b', order: 1 },
+        { id: 'bh6a', from: 'c6', to: 'h6a', order: 1 },
+        { id: 'bh6b', from: 'c6', to: 'h6b', order: 1 },
+      ],
+    };
+
+    // Product 1: Bromonium Ion with INTENTIONALLY SCRAMBLED carbon ordering (p3..p6 first, bridged carbons p1, p2 last!)
+    const bromoniumDoc = {
+      name: 'Bromonium Ion',
+      formula: 'C6H10Br+',
+      nodes: [
+        { id: 'p4', element: 'C', radical: 0 },
+        { id: 'p5', element: 'C', radical: 0 },
+        { id: 'p6', element: 'C', radical: 0 },
+        { id: 'p3', element: 'C', radical: 0 },
+        { id: 'p2', element: 'C', radical: 0 },
+        { id: 'p1', element: 'C', radical: 0 },
+        { id: 'br_bridge', element: 'Br', radical: 0 },
+        { id: 'ph1', element: 'H', radical: 0 },
+        { id: 'ph2', element: 'H', radical: 0 },
+        { id: 'ph3a', element: 'H', radical: 0 },
+        { id: 'ph3b', element: 'H', radical: 0 },
+        { id: 'ph4a', element: 'H', radical: 0 },
+        { id: 'ph4b', element: 'H', radical: 0 },
+        { id: 'ph5a', element: 'H', radical: 0 },
+        { id: 'ph5b', element: 'H', radical: 0 },
+        { id: 'ph6a', element: 'H', radical: 0 },
+        { id: 'ph6b', element: 'H', radical: 0 },
+      ],
+      bonds: [
+        { id: 'pb12', from: 'p1', to: 'p2', order: 1 },
+        { id: 'pb23', from: 'p2', to: 'p3', order: 1 },
+        { id: 'pb34', from: 'p3', to: 'p4', order: 1 },
+        { id: 'pb45', from: 'p4', to: 'p5', order: 1 },
+        { id: 'pb56', from: 'p5', to: 'p6', order: 1 },
+        { id: 'pb61', from: 'p6', to: 'p1', order: 1 },
+        { id: 'pb_br1', from: 'p1', to: 'br_bridge', order: 1 },
+        { id: 'pb_br2', from: 'p2', to: 'br_bridge', order: 1 },
+        { id: 'pbh1', from: 'p1', to: 'ph1', order: 1 },
+        { id: 'pbh2', from: 'p2', to: 'ph2', order: 1 },
+        { id: 'pbh3a', from: 'p3', to: 'ph3a', order: 1 },
+        { id: 'pbh3b', from: 'p3', to: 'ph3b', order: 1 },
+        { id: 'pbh4a', from: 'p4', to: 'ph4a', order: 1 },
+        { id: 'pbh4b', from: 'p4', to: 'ph4b', order: 1 },
+        { id: 'pbh5a', from: 'p5', to: 'ph5a', order: 1 },
+        { id: 'pbh5b', from: 'p5', to: 'ph5b', order: 1 },
+        { id: 'pbh6a', from: 'p6', to: 'ph6a', order: 1 },
+        { id: 'pbh6b', from: 'p6', to: 'ph6b', order: 1 },
+      ],
+    };
+
+    const br2Doc = {
+      name: 'Bromine',
+      formula: 'Br2',
+      nodes: [
+        { id: 'br1', element: 'Br', radical: 0 },
+        { id: 'br2', element: 'Br', radical: 0 },
+      ],
+      bonds: [{ id: 'bb', from: 'br1', to: 'br2', order: 1 }],
+    };
+
+    const brMinusDoc = {
+      name: 'Bromide Ion',
+      formula: 'Br-',
+      nodes: [{ id: 'br', element: 'Br', radical: 0, charge: -1 }],
+      bonds: [],
+    };
+
+    const mRing = freeEngine.buildUniversalMolecule(cyclohexeneDoc);
+    const mBr2 = freeEngine.buildUniversalMolecule(br2Doc);
+    const mBromonium = freeEngine.buildUniversalMolecule(bromoniumDoc);
+    const mBrMinus = freeEngine.buildUniversalMolecule(brMinusDoc);
+
+    const compiled = freeEngine.compileFreeStages(
+      [
+        { id: 'm_ring', doc: cyclohexeneDoc, mol: mRing, formulaHtml: 'C<sub>6</sub>H<sub>10</sub>' },
+        { id: 'm_br2', doc: br2Doc, mol: mBr2, formulaHtml: 'Br<sub>2</sub>' },
+        { id: 'm_brom', doc: bromoniumDoc, mol: mBromonium, formulaHtml: 'C<sub>6</sub>H<sub>10</sub>Br+' },
+        { id: 'm_brm', doc: brMinusDoc, mol: mBrMinus, formulaHtml: 'Br-' },
+      ],
+      [
+        {
+          id: 'st_bromonium',
+          name: 'Bromonium Ion Formation',
+          reactants: ['m_ring', 'm_br2'],
+          products: ['m_brom', 'm_brm'],
+        },
+      ]
+    );
+
+    const stage = compiled[0];
+    // Zero ring C-C sigma bonds should break! Only Br-Br and the C=C pi-bond should break.
+    expect(stage.brokenBondLabels.sort()).toEqual(['Br—Br', 'C=C (π)']);
+    expect(stage.formedBondLabels.sort()).toEqual(['Br—C', 'Br—C']);
+
+    // Verify C=C bond has startOrder 2 -> endOrder 1 and strandWeights splits sigma (1) vs pi (cleaving)
+    const piBond = Object.values(stage.bonds).find((b) => b.startOrder === 2 && b.endOrder === 1);
+    expect(piBond).toBeDefined();
+
+    const tsFrame = freeEngine.sampleFreeStage(stage, 0.4);
+    const sampledPi = tsFrame.bonds[piBond!.key];
+    expect(sampledPi.strandWeights.length).toBe(2);
+    expect(sampledPi.strandWeights[0]).toBe(1); // sigma strand stays intact!
+    expect(sampledPi.strandWeights[1]).toBeGreaterThan(0);
+    expect(sampledPi.strandWeights[1]).toBeLessThan(1); // pi strand is actively cleaving!
+  });
 });

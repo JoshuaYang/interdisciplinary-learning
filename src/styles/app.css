@@ -5982,3 +5982,145 @@ kbd {
   border-color: rgba(217, 119, 6, 0.45);
   color: #b45309;
 }
+
+/* Step 2 Collapsible Atom Mapping Accordion */
+.atom-mapping-accordion {
+  margin-top: 14px;
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 10px;
+  background: var(--surface-subtle, #f8fafc);
+  overflow: hidden;
+}
+
+.atom-mapping-toggle-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 14px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--ink, #0f172a);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.atom-mapping-toggle-btn:hover {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.atom-mapping-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mapping-mode-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.mapping-mode-pill.auto {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+}
+
+.mapping-mode-pill.custom {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.atom-mapping-body {
+  padding: 10px 14px 14px;
+  border-top: 1px solid var(--line, #e2e8f0);
+  background: var(--paper, #ffffff);
+}
+
+.atom-mapping-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.atom-mapping-desc {
+  font-size: 12px;
+  color: var(--muted, #64748b);
+}
+
+.atom-mapping-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line, #cbd5e1);
+  background: var(--paper, #ffffff);
+  color: var(--ink, #0f172a);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.atom-mapping-reset-btn:hover {
+  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
+}
+
+.atom-mapping-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.atom-mapping-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #e2e8f0);
+  background: var(--surface-subtle, #f8fafc);
+}
+
+.atom-mapping-row.locked {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+.atom-map-badge {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 72px;
+  font-size: 12px;
+  color: var(--ink, #0f172a);
+}
+
+.atom-map-badge small {
+  font-size: 10.5px;
+  color: var(--muted, #64748b);
+}
+
+.atom-map-arrow {
+  color: var(--muted, #94a3b8);
+  flex-shrink: 0;
+}
+
+.atom-map-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 6px;
+  border: 1px solid var(--line, #cbd5e1);
+  background: var(--paper, #ffffff);
+  color: var(--ink, #0f172a);
+}

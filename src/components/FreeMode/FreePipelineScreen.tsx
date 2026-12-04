@@ -15,10 +15,13 @@ import {
   ArrowLeft,
   ArrowRight,
   Atom,
+  ChevronDown,
+  ChevronUp,
   Droplets,
   Edit3,
   Flame,
   GripVertical,
+  Link2,
   Move,
   Package,
   Plus,
@@ -203,6 +206,8 @@ export const FreePipelineScreen: React.FC = () => {
   const setStageProcessType = useFreeChemStore((s) => s.setStageProcessType);
   const setStageCondition = useFreeChemStore((s) => s.setStageCondition);
   const setStageSolvent = useFreeChemStore((s) => s.setStageSolvent);
+  const setStageAtomMapping = useFreeChemStore((s) => s.setStageAtomMapping);
+  const compiledStages = useFreeChemStore((s) => s.compiledStages);
   const reorderStage = useFreeChemStore((s) => s.reorderStage);
   const addMolToStageZone = useFreeChemStore((s) => s.addMolToStageZone);
   const clearCurrentStageZones = useFreeChemStore((s) => s.clearCurrentStageZones);
@@ -212,6 +217,7 @@ export const FreePipelineScreen: React.FC = () => {
 
   const [activeDragMolId, setActiveDragMolId] = useState<string | null>(null);
   const [draggingStageIdx, setDraggingStageIdx] = useState<number | null>(null);
+  const [mappingOpen, setMappingOpen] = useState(false);
   const [dropSlot, setDropSlot] = useState<number | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [stageToDelete, setStageToDelete] = useState<{ id: string; name: string } | null>(null);
@@ -671,6 +677,109 @@ export const FreePipelineScreen: React.FC = () => {
                     moleculesMap={moleculesMap}
                   />
                 </div>
+
+                {/* Collapsible Advanced Atom Mapping Panel (MCS Auto + Manual Override) */}
+                {(!currentStage.processType || currentStage.processType === 'reaction') &&
+                  (() => {
+                    const compiledCur = compiledStages.find((c) => c.stageId === currentStage.id);
+                    const rNodes = compiledCur?.reactantHeavyNodes || [];
+                    const pNodes = compiledCur?.productHeavyNodes || [];
+                    const resolved = compiledCur?.resolvedAtomMapping || {};
+                    if (!rNodes.length || !pNodes.length) return null;
+                    const hasManual = Boolean(
+                      currentStage.atomMapping && Object.keys(currentStage.atomMapping).length > 0
+                    );
+
+                    const handleChangeMap = (rGlobalId: string, newPGlobalId: string) => {
+                      const nextMap: Record<string, string> = {
+                        ...(currentStage.atomMapping || {}),
+                      };
+                      // Prevent duplicate target assignment
+                      for (const [k, v] of Object.entries(nextMap)) {
+                        if (v === newPGlobalId && k !== rGlobalId) {
+                          delete nextMap[k];
+                        }
+                      }
+                      if (newPGlobalId) {
+                        nextMap[rGlobalId] = newPGlobalId;
+                      } else {
+                        delete nextMap[rGlobalId];
+                      }
+                      setStageAtomMapping(currentStage.id, nextMap);
+                    };
+
+                    return (
+                      <div className="atom-mapping-accordion">
+                        <button
+                          type="button"
+                          className="atom-mapping-toggle-btn"
+                          onClick={() => setMappingOpen((v) => !v)}
+                        >
+                          <div className="atom-mapping-toggle-left">
+                            <Link2 size={14} />
+                            <span>Atom Mapping (C1, C2, Br1…)</span>
+                            <span className={`mapping-mode-pill ${hasManual ? 'custom' : 'auto'}`}>
+                              {hasManual ? 'Custom Override' : 'Auto · MCS Topology'}
+                            </span>
+                          </div>
+                          {mappingOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                        </button>
+
+                        {mappingOpen && (
+                          <div className="atom-mapping-body">
+                            <div className="atom-mapping-toolbar">
+                              <span className="atom-mapping-desc">
+                                Automatically preserves ring &amp; chain scaffolds. Override any heavy atom below if needed for rearrangements.
+                              </span>
+                              {hasManual && (
+                                <button
+                                  type="button"
+                                  className="atom-mapping-reset-btn"
+                                  onClick={() => setStageAtomMapping(currentStage.id, undefined)}
+                                >
+                                  <RotateCcw size={12} />
+                                  <span>Reset to Auto (MCS)</span>
+                                </button>
+                              )}
+                            </div>
+                            <div className="atom-mapping-grid">
+                              {rNodes.map((rn) => {
+                                const sameElProducts = pNodes.filter((pn) => pn.element === rn.element);
+                                const mappedPId =
+                                  currentStage.atomMapping?.[rn.globalId] || resolved[rn.globalId] || '';
+                                const isLocked = Boolean(currentStage.atomMapping?.[rn.globalId]);
+                                return (
+                                  <div
+                                    key={rn.globalId}
+                                    className={`atom-mapping-row ${isLocked ? 'locked' : ''}`}
+                                  >
+                                    <span className="atom-map-badge reactant">
+                                      <strong>{rn.displayLabel}</strong>
+                                      <small>{rn.molFormula}</small>
+                                    </span>
+                                    <ArrowRight size={13} className="atom-map-arrow" />
+                                    <select
+                                      className="atom-map-select"
+                                      value={mappedPId}
+                                      aria-label={`Map reactant ${rn.displayLabel} to product atom`}
+                                      onChange={(e) => handleChangeMap(rn.globalId, e.target.value)}
+                                    >
+                                      <option value="">Auto</option>
+                                      {sameElProducts.map((pn) => (
+                                        <option key={pn.globalId} value={pn.globalId}>
+                                          {pn.displayLabel} ({pn.molFormula} · {pn.hCount}H)
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
               </div>
             </div>
           )}

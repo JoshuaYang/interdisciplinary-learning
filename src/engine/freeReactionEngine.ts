@@ -45,11 +45,17 @@ export interface FreeStageDef {
   /** Optional user-dragged [dx, dy] offsets per molecule instance */
   reactantOffsets?: Record<number, [number, number]>;
   productOffsets?: Record<number, [number, number]>;
+  /** Optional user-rotated Z-axis angle (degrees) per molecule instance */
+  reactantRotations?: Record<number, number>;
+  productRotations?: Record<number, number>;
+  /** Optional manual heavy-atom mapping overrides: reactantGlobalId ("r_0_c1") -> productGlobalId ("p_0_c2") */
+  atomMapping?: Record<string, string>;
 }
 
 export interface FreeStageAtomState {
   id: string;
   element: string;
+  displayLabel: string; // e.g. "C1", "C2", "Br1"
   startPos: [number, number, number];
   approachPos: [number, number, number];
   departPos: [number, number, number];
@@ -66,9 +72,21 @@ export interface FreeStageBondState {
   key: string;
   atoms: [string, string];
   order: number;
+  startOrder: number; // 0 | 1 | 2 | 3
+  endOrder: number;   // 0 | 1 | 2 | 3
   inReactants: boolean;
   inProducts: boolean;
-  label: string; // e.g. "C—H"
+  label: string; // e.g. "C—H", "C=C (π)"
+}
+
+export interface FreeStageMappingNode {
+  globalId: string;
+  element: string;
+  displayLabel: string;
+  molFormula: string;
+  instanceIdx: number;
+  hCount: number;
+  maxBondOrder: number;
 }
 
 export interface FreeStageLabelInstance {
@@ -95,6 +113,10 @@ export interface CompiledFreeStage {
   formedBondLabels: string[];
   reactantLabels: FreeStageLabelInstance[];
   productLabels: FreeStageLabelInstance[];
+  /** Heavy-atom mapping metadata for Step 2 Atom Mapping editor */
+  reactantHeavyNodes?: FreeStageMappingNode[];
+  productHeavyNodes?: FreeStageMappingNode[];
+  resolvedAtomMapping?: Record<string, string>;
   duration: number;
 }
 
@@ -104,6 +126,7 @@ export interface FreeSampledFrame {
     {
       id: string;
       element: string;
+      displayLabel: string;
       position: [number, number, number];
       radical: number;
       opacity: number;
@@ -114,7 +137,10 @@ export interface FreeSampledFrame {
     {
       atoms: [string, string];
       order: number;
+      startOrder: number;
+      endOrder: number;
       weight: number;
+      strandWeights: number[];
       opacity: number;
     }
   >;
@@ -1588,6 +1614,233 @@ export function buildUniversalMolecule(doc: any): MoleculeModel {
   };
 }
 
+function formatBondChangeLabel(
+  el1: string,
+  el2: string,
+  fromOrder: number,
+  toOrder: number
+): string {
+  const [a, b] = [el1, el2].sort();
+  const hi = Math.max(fromOrder, toOrder);
+  const lo = Math.min(fromOrder, toOrder);
+  const sep = hi >= 3 ? '≡' : hi === 2 ? '=' : '—';
+  if (lo === 0) {
+    return `${a}${sep}${b}`;
+  }
+  const diff = hi - lo;
+  return `${a}${sep}${b} (${diff > 1 ? `${diff}π` : 'π'})`;
+}
+
+interface HeavyGraphNode {
+  globalId: string;
+  element: string;
+  instanceIdx: number;
+  hCount: number;
+  maxBondOrder: number;
+  heavyNeighbors: { id: string; order: number }[];
+}
+
+/**
+ * Topology-aware Maximum Common Subgraph (MCS) heavy-atom mapper with optional manual overrides.
+ * Preserves cyclic scaffolds (e.g. cyclohexene -> bromonium ion) and minimizes total bond changes.
+ */
+function computeOptimalHeavyAtomMapping(
+  rNodes: HeavyGraphNode[],
+  pNodes: HeavyGraphNode[],
+  manualOverrides?: Record<string, string>
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!rNodes.length || !pNodes.length) return result;
+
+  const rById = new Map(rNodes.map((n) => [n.globalId, n]));
+  const pById = new Map(pNodes.map((n) => [n.globalId, n]));
+
+  const rBondMap = new Map<string, number>();
+  for (const rn of rNodes) {
+    for (const nb of rn.heavyNeighbors) {
+      rBondMap.set(`${rn.globalId}|${nb.id}`, nb.order);
+    }
+  }
+  const pBondMap = new Map<string, number>();
+  for (const pn of pNodes) {
+    for (const nb of pn.heavyNeighbors) {
+      pBondMap.set(`${pn.globalId}|${nb.id}`, nb.order);
+    }
+  }
+
+  // 1. Apply valid user manual mapping overrides first (hard locks)
+  const lockedR = new Set<string>();
+  const lockedP = new Set<string>();
+  if (manualOverrides) {
+    for (const [rId, pId] of Object.entries(manualOverrides)) {
+      const rn = rById.get(rId);
+      const pn = pById.get(pId);
+      if (rn && pn && rn.element === pn.element && !lockedR.has(rId) && !lockedP.has(pId)) {
+        result.set(rId, pId);
+        lockedR.add(rId);
+        lockedP.add(pId);
+      }
+    }
+  }
+
+  const freeR = rNodes.filter((n) => !lockedR.has(n.globalId));
+  const freeP = pNodes.filter((n) => !lockedP.has(n.globalId));
+  if (!freeR.length || !freeP.length) return result;
+
+  // Order freeR by connectivity (BFS from highest-degree heavy atom) so branch-and-bound
+  // grows connected scaffolds immediately and prunes bad ring permutations early.
+  const orderedR: HeavyGraphNode[] = [];
+  const visited = new Set<string>();
+  const sortedSeeds = [...freeR].sort(
+    (a, b) =>
+      b.heavyNeighbors.length - a.heavyNeighbors.length ||
+      b.maxBondOrder - a.maxBondOrder ||
+      a.hCount - b.hCount
+  );
+  for (const seed of sortedSeeds) {
+    if (visited.has(seed.globalId)) continue;
+    const queue = [seed];
+    visited.add(seed.globalId);
+    while (queue.length) {
+      const cur = queue.shift()!;
+      orderedR.push(cur);
+      const nexts = cur.heavyNeighbors
+        .map((nb) => rById.get(nb.id))
+        .filter((x): x is HeavyGraphNode => Boolean(x && !lockedR.has(x.globalId) && !visited.has(x.globalId)))
+        .sort((a, b) => b.heavyNeighbors.length - a.heavyNeighbors.length);
+      for (const nx of nexts) {
+        visited.add(nx.globalId);
+        queue.push(nx);
+      }
+    }
+  }
+
+  // Group freeP by element
+  const pByEl = new Map<string, HeavyGraphNode[]>();
+  for (const pn of freeP) {
+    const arr = pByEl.get(pn.element) || [];
+    arr.push(pn);
+    pByEl.set(pn.element, arr);
+  }
+
+  // Local environment compatibility score between a reactant heavy atom and product heavy atom
+  const localScore = (rn: HeavyGraphNode, pn: HeavyGraphNode): number => {
+    let sc = 0;
+    // Matching hydrogen count is a strong signal (e.g. =CH- with 1 H vs -CH2- with 2 H)
+    if (rn.hCount === pn.hCount) sc += 24;
+    else sc -= Math.abs(rn.hCount - pn.hCount) * 14;
+    // Matching heavy degree
+    sc -= Math.abs(rn.heavyNeighbors.length - pn.heavyNeighbors.length) * 5;
+    // Matching max bond order
+    if (rn.maxBondOrder === pn.maxBondOrder) sc += 6;
+    return sc;
+  };
+
+  // Precompute max possible incremental bond score per remaining depth for pruning
+  const maxRemainingScore: number[] = new Array(orderedR.length + 1).fill(0);
+  for (let i = orderedR.length - 1; i >= 0; i--) {
+    const deg = orderedR[i].heavyNeighbors.length;
+    maxRemainingScore[i] = maxRemainingScore[i + 1] + deg * 120 + 35;
+  }
+
+  let bestScore = -Infinity;
+  let bestMap = new Map<string, string>(result);
+  let nodesVisited = 0;
+  const MAX_SEARCH_NODES = 8000;
+
+  const currentMap = new Map<string, string>(result);
+  const usedP = new Set<string>(lockedP);
+
+  const dfs = (idx: number, accScore: number) => {
+    nodesVisited++;
+    if (nodesVisited > MAX_SEARCH_NODES) return;
+
+    if (idx === orderedR.length) {
+      if (accScore > bestScore) {
+        bestScore = accScore;
+        bestMap = new Map(currentMap);
+      }
+      return;
+    }
+
+    if (accScore + maxRemainingScore[idx] <= bestScore) {
+      return;
+    }
+
+    const rn = orderedR[idx];
+    const candidates = (pByEl.get(rn.element) || []).filter((pn) => !usedP.has(pn.globalId));
+
+    if (candidates.length === 0) {
+      dfs(idx + 1, accScore);
+      return;
+    }
+
+    // Score each candidate against already-mapped neighbors (this enforces scaffold preservation!)
+    const scored = candidates.map((pn) => {
+      let delta = localScore(rn, pn);
+      for (const nb of rn.heavyNeighbors) {
+        const mappedNbP = currentMap.get(nb.id);
+        if (!mappedNbP) continue;
+        const pOrder = pBondMap.get(`${pn.globalId}|${mappedNbP}`);
+        if (pOrder !== undefined) {
+          delta += 100; // Conserved heavy-atom covalent bond!
+          if (pOrder === nb.order) delta += 15; // Same bond order bonus
+        }
+      }
+      return { pn, delta };
+    });
+
+    // Sort candidates best-first so optimal solution is found quickly
+    scored.sort((a, b) => b.delta - a.delta);
+
+    for (const { pn, delta } of scored) {
+      currentMap.set(rn.globalId, pn.globalId);
+      usedP.add(pn.globalId);
+      dfs(idx + 1, accScore + delta);
+      usedP.delete(pn.globalId);
+      currentMap.delete(rn.globalId);
+      if (nodesVisited > MAX_SEARCH_NODES) break;
+    }
+  };
+
+  dfs(0, 0);
+  return bestMap;
+}
+
+/**
+ * Compute optimal Z-axis rotation angle (in degrees) so a product molecule's conserved heavy-atom
+ * scaffold aligns smoothly with its reactant orientation (prevents 180-degree ring flips).
+ */
+function computeBestZAlignmentDeg(
+  pairs: { rPos: [number, number, number]; pPos: [number, number, number] }[]
+): number {
+  if (pairs.length < 2) return 0;
+  let rCx = 0, rCy = 0, pCx = 0, pCy = 0;
+  for (const { rPos, pPos } of pairs) {
+    rCx += rPos[0];
+    rCy += rPos[1];
+    pCx += pPos[0];
+    pCy += pPos[1];
+  }
+  rCx /= pairs.length;
+  rCy /= pairs.length;
+  pCx /= pairs.length;
+  pCy /= pairs.length;
+
+  let dot = 0;
+  let cross = 0;
+  for (const { rPos, pPos } of pairs) {
+    const rx = rPos[0] - rCx;
+    const ry = rPos[1] - rCy;
+    const px = pPos[0] - pCx;
+    const py = pPos[1] - pCy;
+    dot += px * rx + py * ry;
+    cross += px * ry - py * rx;
+  }
+  if (Math.hypot(dot, cross) < 1e-4) return 0;
+  return (Math.atan2(cross, dot) * 180) / Math.PI;
+}
+
 /**
  * Compute adaptive spatial offsets for K molecules based on actual 3D atomic bounding boxes
  * so long molecules (e.g. Grignard reagents, ZnBr2, alkane chains) never overlap by default.
@@ -1688,29 +1941,38 @@ export function compileFreeStages(
       const productLabels: FreeStageLabelInstance[] = [];
 
       let atomCounter = 1;
+      const elCounters: Record<string, number> = {};
 
       allItems.forEach(({ item, role, roleIdx }, allIdx) => {
         const sOff = startOffsets[allIdx];
         const eOff = endOffsets[allIdx];
         const yBase = 0.25;
+        const rotDeg =
+          role === 'reactants'
+            ? stage.reactantRotations?.[roleIdx] || 0
+            : stage.productRotations?.[roleIdx] || 0;
 
         const instAtomIds: string[] = [];
         const localToGlobal = new Map<string, string>();
 
         item.mol.atoms.forEach((a) => {
           const uId = `a_${atomCounter++}`;
+          elCounters[a.element] = (elCounters[a.element] || 0) + 1;
+          const displayLabel = `${a.element}${elCounters[a.element]}`;
           instAtomIds.push(uId);
           localToGlobal.set(a.id, uId);
 
+          const rotatedLocal = rotDeg ? core.rotate(a.position, [0, 0, rotDeg]) : a.position;
+
           const startPos: [number, number, number] = [
-            a.position[0] + sOff[0],
-            a.position[1] + sOff[1] + yBase,
-            a.position[2] + sOff[2],
+            rotatedLocal[0] + sOff[0],
+            rotatedLocal[1] + sOff[1] + yBase,
+            rotatedLocal[2] + sOff[2],
           ];
           const endPos: [number, number, number] = [
-            a.position[0] + eOff[0],
-            a.position[1] + eOff[1] + yBase,
-            a.position[2] + eOff[2],
+            rotatedLocal[0] + eOff[0],
+            rotatedLocal[1] + eOff[1] + yBase,
+            rotatedLocal[2] + eOff[2],
           ];
           const midPos: [number, number, number] = [
             (startPos[0] + endPos[0]) / 2,
@@ -1721,6 +1983,7 @@ export function compileFreeStages(
           atoms[uId] = {
             id: uId,
             element: a.element,
+            displayLabel,
             startPos,
             approachPos: midPos,
             departPos: endPos,
@@ -1741,10 +2004,13 @@ export function compileFreeStages(
           const k = core.key([u1, u2]);
           const el1 = atoms[u1].element;
           const el2 = atoms[u2].element;
+          const ord = b.order || 1;
           bonds[k] = {
             key: k,
             atoms: [u1, u2],
-            order: b.order || 1,
+            order: ord,
+            startOrder: ord,
+            endOrder: ord,
             inReactants: true,
             inProducts: true,
             label: getCanonicalBondKey(el1, el2).replace('-', '—'),
@@ -1809,27 +2075,36 @@ export function compileFreeStages(
       const productLabels: FreeStageLabelInstance[] = [];
 
       let atomCounter = 1;
+      const elCounters: Record<string, number> = {};
       const offsets = computeAdaptiveOffsets(activeItems, 'separated', undefined, activeUserOffsets);
 
       activeItems.forEach((item, instIdx) => {
         const offset = offsets[instIdx];
+        const rotDeg =
+          activeRole === 'reactants'
+            ? stage.reactantRotations?.[instIdx] || 0
+            : stage.productRotations?.[instIdx] || 0;
         const instAtomIds: string[] = [];
         const localToGlobal = new Map<string, string>();
 
         item.mol.atoms.forEach((a) => {
           const uId = `a_${atomCounter++}`;
+          elCounters[a.element] = (elCounters[a.element] || 0) + 1;
+          const displayLabel = `${a.element}${elCounters[a.element]}`;
           instAtomIds.push(uId);
           localToGlobal.set(a.id, uId);
 
+          const rotatedLocal = rotDeg ? core.rotate(a.position, [0, 0, rotDeg]) : a.position;
           const basePos: [number, number, number] = [
-            a.position[0] + offset[0],
-            a.position[1] + offset[1],
-            a.position[2] + offset[2],
+            rotatedLocal[0] + offset[0],
+            rotatedLocal[1] + offset[1],
+            rotatedLocal[2] + offset[2],
           ];
 
           atoms[uId] = {
             id: uId,
             element: a.element,
+            displayLabel,
             startPos: basePos,
             approachPos: basePos,
             departPos: basePos,
@@ -1850,10 +2125,13 @@ export function compileFreeStages(
           const k = core.key([u1, u2]);
           const el1 = atoms[u1].element;
           const el2 = atoms[u2].element;
+          const ord = b.order || 1;
           bonds[k] = {
             key: k,
             atoms: [u1, u2],
-            order: b.order || 1,
+            order: ord,
+            startOrder: ord,
+            endOrder: ord,
             inReactants: true,
             inProducts: true,
             label: getCanonicalBondKey(el1, el2).replace('-', '—'),
@@ -1948,60 +2226,122 @@ export function compileFreeStages(
       });
     });
 
-    // Smart Atom Pairing between rAtoms and pAtoms:
-    // 1. Pair heavy/center atoms first (non-H) in instance order
-    // 2. Pair H atoms attached to the same paired center atom so conserved groups stay together!
-    // 3. Pair any remaining atoms of the same element
-    const rToP = new Map<string, InstanceAtom>();
-    const usedP = new Set<string>();
-
-    // Helper: find bonded neighbors inside an instance
-    const rAdj = new Map<string, string[]>();
+    // Build adjacency maps with bond orders for MCS topology mapping
+    const rAdj = new Map<string, { id: string; order: number }[]>();
     rItems.forEach((item, instIdx) => {
       item.mol.bonds.forEach((b) => {
         const g1 = `r_${instIdx}_${b.atoms[0]}`;
         const g2 = `r_${instIdx}_${b.atoms[1]}`;
-        rAdj.set(g1, [...(rAdj.get(g1) || []), g2]);
-        rAdj.set(g2, [...(rAdj.get(g2) || []), g1]);
+        const ord = b.order || 1;
+        rAdj.set(g1, [...(rAdj.get(g1) || []), { id: g2, order: ord }]);
+        rAdj.set(g2, [...(rAdj.get(g2) || []), { id: g1, order: ord }]);
       });
     });
 
-    const pAdj = new Map<string, string[]>();
+    const pAdj = new Map<string, { id: string; order: number }[]>();
     pItems.forEach((item, instIdx) => {
       item.mol.bonds.forEach((b) => {
         const g1 = `p_${instIdx}_${b.atoms[0]}`;
         const g2 = `p_${instIdx}_${b.atoms[1]}`;
-        pAdj.set(g1, [...(pAdj.get(g1) || []), g2]);
-        pAdj.set(g2, [...(pAdj.get(g2) || []), g1]);
+        const ord = b.order || 1;
+        pAdj.set(g1, [...(pAdj.get(g1) || []), { id: g2, order: ord }]);
+        pAdj.set(g2, [...(pAdj.get(g2) || []), { id: g1, order: ord }]);
       });
     });
 
-    // Step 1: Pair non-H atoms first, preferring centers with highest degree similarity
-    const nonHR = rAtoms.filter((a) => a.element !== 'H');
-    for (const ra of nonHR) {
-      const candidates = pAtoms.filter((pa) => pa.element === ra.element && !usedP.has(pa.globalId));
-      if (candidates.length > 0) {
-        const chosen = candidates[0];
-        rToP.set(ra.globalId, chosen);
-        usedP.add(chosen.globalId);
+    const rAtomById = new Map(rAtoms.map((a) => [a.globalId, a]));
+    const pAtomById = new Map(pAtoms.map((a) => [a.globalId, a]));
 
-        // Immediately pair shared H neighbors of this center!
-        const rHNeighbors = (rAdj.get(ra.globalId) || [])
-          .map((id) => rAtoms.find((x) => x.globalId === id)!)
-          .filter((x) => x && x.element === 'H' && !rToP.has(x.globalId));
-        const pHNeighbors = (pAdj.get(chosen.globalId) || [])
-          .map((id) => pAtoms.find((x) => x.globalId === id)!)
-          .filter((x) => x && x.element === 'H' && !usedP.has(x.globalId));
+    // Build heavy-atom graph nodes for MCS mapping & Step 2 Atom Mapping UI
+    const rElCount: Record<string, number> = {};
+    const rHeavyNodes: HeavyGraphNode[] = [];
+    const reactantHeavyNodes: FreeStageMappingNode[] = [];
+    for (const ra of rAtoms) {
+      if (ra.element === 'H') continue;
+      rElCount[ra.element] = (rElCount[ra.element] || 0) + 1;
+      const nbs = rAdj.get(ra.globalId) || [];
+      const hCount = nbs.filter((nb) => rAtomById.get(nb.id)?.element === 'H').length;
+      const heavyNeighbors = nbs.filter((nb) => rAtomById.get(nb.id)?.element !== 'H');
+      const maxBondOrder = nbs.reduce((m, nb) => Math.max(m, nb.order), 1);
+      rHeavyNodes.push({
+        globalId: ra.globalId,
+        element: ra.element,
+        instanceIdx: ra.instanceIdx,
+        hCount,
+        maxBondOrder,
+        heavyNeighbors,
+      });
+      reactantHeavyNodes.push({
+        globalId: ra.globalId,
+        element: ra.element,
+        displayLabel: `${ra.element}${rElCount[ra.element]}`,
+        molFormula: rItems[ra.instanceIdx].mol.formula,
+        instanceIdx: ra.instanceIdx,
+        hCount,
+        maxBondOrder,
+      });
+    }
 
-        const pairCount = Math.min(rHNeighbors.length, pHNeighbors.length);
-        for (let k = 0; k < pairCount; k++) {
-          rToP.set(rHNeighbors[k].globalId, pHNeighbors[k]);
-          usedP.add(pHNeighbors[k].globalId);
-        }
+    const pElCount: Record<string, number> = {};
+    const pHeavyNodes: HeavyGraphNode[] = [];
+    const productHeavyNodes: FreeStageMappingNode[] = [];
+    for (const pa of pAtoms) {
+      if (pa.element === 'H') continue;
+      pElCount[pa.element] = (pElCount[pa.element] || 0) + 1;
+      const nbs = pAdj.get(pa.globalId) || [];
+      const hCount = nbs.filter((nb) => pAtomById.get(nb.id)?.element === 'H').length;
+      const heavyNeighbors = nbs.filter((nb) => pAtomById.get(nb.id)?.element !== 'H');
+      const maxBondOrder = nbs.reduce((m, nb) => Math.max(m, nb.order), 1);
+      pHeavyNodes.push({
+        globalId: pa.globalId,
+        element: pa.element,
+        instanceIdx: pa.instanceIdx,
+        hCount,
+        maxBondOrder,
+        heavyNeighbors,
+      });
+      productHeavyNodes.push({
+        globalId: pa.globalId,
+        element: pa.element,
+        displayLabel: `${pa.element}${pElCount[pa.element]}`,
+        molFormula: pItems[pa.instanceIdx].mol.formula,
+        instanceIdx: pa.instanceIdx,
+        hCount,
+        maxBondOrder,
+      });
+    }
+
+    // Step 1: Topology-aware MCS heavy-atom mapping (with optional user manual overrides)
+    const heavyMapping = computeOptimalHeavyAtomMapping(rHeavyNodes, pHeavyNodes, stage.atomMapping);
+    const resolvedAtomMapping: Record<string, string> = {};
+    const rToP = new Map<string, InstanceAtom>();
+    const usedP = new Set<string>();
+
+    for (const [rId, pId] of heavyMapping.entries()) {
+      const pa = pAtomById.get(pId);
+      if (!pa) continue;
+      rToP.set(rId, pa);
+      usedP.add(pId);
+      resolvedAtomMapping[rId] = pId;
+    }
+
+    // Step 2: Pair H atoms attached to the same mapped heavy center (closest spatial match)
+    for (const [rId, paCenter] of rToP.entries()) {
+      const rHNeighbors = (rAdj.get(rId) || [])
+        .map((nb) => rAtomById.get(nb.id))
+        .filter((x): x is InstanceAtom => Boolean(x && x.element === 'H' && !rToP.has(x.globalId)));
+      const pHNeighbors = (pAdj.get(paCenter.globalId) || [])
+        .map((nb) => pAtomById.get(nb.id))
+        .filter((x): x is InstanceAtom => Boolean(x && x.element === 'H' && !usedP.has(x.globalId)));
+
+      const pairCount = Math.min(rHNeighbors.length, pHNeighbors.length);
+      for (let k = 0; k < pairCount; k++) {
+        rToP.set(rHNeighbors[k].globalId, pHNeighbors[k]);
+        usedP.add(pHNeighbors[k].globalId);
       }
     }
 
-    // Step 2: Pair any remaining atoms of matching element
+    // Step 3: Pair any remaining unmatched atoms of matching element
     for (const ra of rAtoms) {
       if (rToP.has(ra.globalId)) continue;
       const candidate = pAtoms.find((pa) => pa.element === ra.element && !usedP.has(pa.globalId));
@@ -2011,24 +2351,29 @@ export function compileFreeStages(
       }
     }
 
-    // Smart orientation of reactant molecules: if an atom in Reactant i transfers to another Product instance,
-    // rotate Reactant i around Y/Z so that the transferring atom faces toward the center (x=0)!
-    const rRotations: [number, number, number][] = rItems.map(() => [0, 0, 0]);
+    // Smart orientation of reactant molecules:
+    // Respect explicit user Z-rotation if set; otherwise auto-orient small transferring species
+    const rRotations: [number, number, number][] = rItems.map((_, idx) => {
+      const userZ = stage.reactantRotations?.[idx];
+      return userZ ? [0, 0, userZ] : [0, 0, 0];
+    });
     rItems.forEach((item, instIdx) => {
+      if (stage.reactantRotations?.[instIdx]) return;
       if (rItems.length < 2 || item.mol.atoms.length < 2) return;
+      // Avoid rotating large cyclic scaffolds (> 4 heavy atoms) around Y so rings stay face-on
+      const heavyCount = item.mol.atoms.filter((a) => a.element !== 'H').length;
+      if (heavyCount > 4) return;
       const instAtoms = rAtoms.filter((a) => a.instanceIdx === instIdx);
-      // Find an atom that changes its partner group in products
       const transferring = instAtoms.find((ra) => {
         const pa = rToP.get(ra.globalId);
         if (!pa) return false;
         const rNeighbors = rAdj.get(ra.globalId) || [];
-        return rNeighbors.some((rnId) => {
-          const pn = rToP.get(rnId);
+        return rNeighbors.some((nb) => {
+          const pn = rToP.get(nb.id);
           return pn && pn.instanceIdx !== pa.instanceIdx;
         });
       });
-      if (transferring && (Math.hypot(...transferring.localPos) > 0.2)) {
-        // Point towards +X if inst is on the left, or -X if inst is on the right
+      if (transferring && Math.hypot(...transferring.localPos) > 0.2) {
         const targetSign = rBaseOffsets[instIdx][0] <= 0 ? 1 : -1;
         const [lx, , lz] = transferring.localPos;
         const currentYaw = Math.atan2(lx, lz);
@@ -2038,6 +2383,38 @@ export function compileFreeStages(
       }
     });
 
+    // Rigid Z-axis alignment for product molecules so conserved scaffolds (like cyclohexene rings)
+    // do not flip upside-down during reaction animation!
+    const pRotations: [number, number, number][] = pItems.map((_, pIdx) => {
+      const userZ = stage.productRotations?.[pIdx];
+      if (userZ) return [0, 0, userZ];
+
+      // Find reactant instance sharing the most heavy atoms with this product instance
+      const pairsByRInst = new Map<
+        number,
+        { rPos: [number, number, number]; pPos: [number, number, number] }[]
+      >();
+      for (const ra of rAtoms) {
+        if (ra.element === 'H') continue;
+        const pa = rToP.get(ra.globalId);
+        if (!pa || pa.instanceIdx !== pIdx) continue;
+        const rotR = core.rotate(ra.localPos, rRotations[ra.instanceIdx]);
+        const list = pairsByRInst.get(ra.instanceIdx) || [];
+        list.push({ rPos: rotR, pPos: pa.localPos });
+        pairsByRInst.set(ra.instanceIdx, list);
+      }
+
+      let bestPairs: { rPos: [number, number, number]; pPos: [number, number, number] }[] = [];
+      for (const list of pairsByRInst.values()) {
+        if (list.length > bestPairs.length) bestPairs = list;
+      }
+      if (bestPairs.length >= 2) {
+        const alignZ = computeBestZAlignmentDeg(bestPairs);
+        return [0, 0, alignZ];
+      }
+      return [0, 0, 0];
+    });
+
     const rSepOffsets = computeAdaptiveOffsets(rItems, 'separated', rRotations, stage.reactantOffsets);
     const rContactOffsets =
       rItems.length <= 1
@@ -2045,18 +2422,24 @@ export function compileFreeStages(
         : computeAdaptiveOffsets(rItems, 'contact', rRotations);
     const pContactOffsets =
       pItems.length <= 1
-        ? computeAdaptiveOffsets(pItems, 'separated')
-        : computeAdaptiveOffsets(pItems, 'contact');
-    const pSepOffsets = computeAdaptiveOffsets(pItems, 'separated', undefined, stage.productOffsets);
+        ? computeAdaptiveOffsets(pItems, 'separated', pRotations)
+        : computeAdaptiveOffsets(pItems, 'contact', pRotations);
+    const pSepOffsets = computeAdaptiveOffsets(pItems, 'separated', pRotations, stage.productOffsets);
 
     const atoms: Record<string, FreeStageAtomState> = {};
     const pGlobalToUnifiedId = new Map<string, string>();
     const rGlobalToUnifiedId = new Map<string, string>();
 
     let atomCounter = 1;
+    const unifiedElCounters: Record<string, number> = {};
+    const rLabelLookup = new Map(reactantHeavyNodes.map((n) => [n.globalId, n.displayLabel]));
+
     // Matched + Reactant-only atoms
     for (const ra of rAtoms) {
       const uid = `atom_${atomCounter++}`;
+      unifiedElCounters[ra.element] = (unifiedElCounters[ra.element] || 0) + 1;
+      const displayLabel =
+        rLabelLookup.get(ra.globalId) || `${ra.element}${unifiedElCounters[ra.element]}`;
       rGlobalToUnifiedId.set(ra.globalId, uid);
       const rotLocal = core.rotate(ra.localPos, rRotations[ra.instanceIdx]);
       const startPos = core.add(rotLocal, rSepOffsets[ra.instanceIdx]);
@@ -2065,11 +2448,13 @@ export function compileFreeStages(
       const matchedP = rToP.get(ra.globalId);
       if (matchedP) {
         pGlobalToUnifiedId.set(matchedP.globalId, uid);
-        const departPos = core.add(matchedP.localPos, pContactOffsets[matchedP.instanceIdx]);
-        const endPos = core.add(matchedP.localPos, pSepOffsets[matchedP.instanceIdx]);
+        const rotPLocal = core.rotate(matchedP.localPos, pRotations[matchedP.instanceIdx]);
+        const departPos = core.add(rotPLocal, pContactOffsets[matchedP.instanceIdx]);
+        const endPos = core.add(rotPLocal, pSepOffsets[matchedP.instanceIdx]);
         atoms[uid] = {
           id: uid,
           element: ra.element,
+          displayLabel,
           startPos,
           approachPos,
           departPos,
@@ -2086,6 +2471,7 @@ export function compileFreeStages(
         atoms[uid] = {
           id: uid,
           element: ra.element,
+          displayLabel,
           startPos,
           approachPos,
           departPos: [approachPos[0], approachPos[1] + 0.8, approachPos[2]],
@@ -2104,12 +2490,16 @@ export function compileFreeStages(
     for (const pa of pAtoms) {
       if (usedP.has(pa.globalId)) continue;
       const uid = `atom_${atomCounter++}`;
+      unifiedElCounters[pa.element] = (unifiedElCounters[pa.element] || 0) + 1;
+      const displayLabel = `${pa.element}${unifiedElCounters[pa.element]}`;
       pGlobalToUnifiedId.set(pa.globalId, uid);
-      const departPos = core.add(pa.localPos, pContactOffsets[pa.instanceIdx]);
-      const endPos = core.add(pa.localPos, pSepOffsets[pa.instanceIdx]);
+      const rotPLocal = core.rotate(pa.localPos, pRotations[pa.instanceIdx]);
+      const departPos = core.add(rotPLocal, pContactOffsets[pa.instanceIdx]);
+      const endPos = core.add(rotPLocal, pSepOffsets[pa.instanceIdx]);
       atoms[uid] = {
         id: uid,
         element: pa.element,
+        displayLabel,
         startPos: [departPos[0], departPos[1] + 1.4, departPos[2]],
         approachPos: [departPos[0], departPos[1] + 0.8, departPos[2]],
         departPos,
@@ -2123,7 +2513,7 @@ export function compileFreeStages(
       };
     }
 
-    // Compile unified bonds across Reactants and Products
+    // Compile unified bonds across Reactants and Products with explicit startOrder & endOrder
     const bonds: Record<string, FreeStageBondState> = {};
 
     rItems.forEach((item, instIdx) => {
@@ -2134,13 +2524,16 @@ export function compileFreeStages(
         const k = core.key([u1, u2]);
         const el1 = atoms[u1].element;
         const el2 = atoms[u2].element;
+        const ord = b.order || 1;
         bonds[k] = {
           key: k,
           atoms: [u1, u2],
-          order: b.order || 1,
+          order: ord,
+          startOrder: ord,
+          endOrder: 0,
           inReactants: true,
           inProducts: false,
-          label: getCanonicalBondKey(el1, el2).replace('-', '—'),
+          label: formatBondChangeLabel(el1, el2, ord, 0),
         };
       });
     });
@@ -2153,27 +2546,36 @@ export function compileFreeStages(
         const k = core.key([u1, u2]);
         const el1 = atoms[u1].element;
         const el2 = atoms[u2].element;
+        const ord = b.order || 1;
         if (bonds[k]) {
           bonds[k].inProducts = true;
-          bonds[k].order = b.order || bonds[k].order;
+          bonds[k].endOrder = ord;
+          bonds[k].order = Math.max(bonds[k].startOrder, ord);
+          bonds[k].label =
+            bonds[k].startOrder !== ord
+              ? formatBondChangeLabel(el1, el2, bonds[k].startOrder, ord)
+              : formatBondChangeLabel(el1, el2, ord, 0);
         } else {
           bonds[k] = {
             key: k,
             atoms: [u1, u2],
-            order: b.order || 1,
+            order: ord,
+            startOrder: 0,
+            endOrder: ord,
             inReactants: false,
             inProducts: true,
-            label: getCanonicalBondKey(el1, el2).replace('-', '—'),
+            label: formatBondChangeLabel(el1, el2, 0, ord),
           };
         }
       });
     });
 
+    // Detect full bond cleavage AND partial π-bond cleavage (e.g. C=C 2 -> 1 => "C=C (π)")
     const brokenBondLabels = Object.values(bonds)
-      .filter((b) => b.inReactants && !b.inProducts)
+      .filter((b) => b.startOrder > b.endOrder)
       .map((b) => b.label);
     const formedBondLabels = Object.values(bonds)
-      .filter((b) => !b.inReactants && b.inProducts)
+      .filter((b) => b.endOrder > b.startOrder)
       .map((b) => b.label);
 
     const reactantLabels: FreeStageLabelInstance[] = rItems.map((item, instIdx) => ({
@@ -2228,6 +2630,9 @@ export function compileFreeStages(
       formedBondLabels,
       reactantLabels,
       productLabels,
+      reactantHeavyNodes,
+      productHeavyNodes,
+      resolvedAtomMapping,
       duration: 4.6,
     };
   });
@@ -2236,7 +2641,7 @@ export function compileFreeStages(
 /**
  * Sample a 3D frame at `progress ∈ [0, 1]` for a compiled custom stage:
  * - [0.00 -> 0.28]: Reactants approach from separated positions to collision zone
- * - [0.28 -> 0.52]: Old covalent bonds stretch, cleave, and break cleanly (Bond Cleavage)
+ * - [0.28 -> 0.52]: Old covalent / π bonds stretch, cleave, and break cleanly (Bond Cleavage)
  * - [0.52 -> 0.76]: Intermediate fragments rotate/align and form new bonds (Bond Formation)
  * - [0.76 -> 1.00]: Products separate from collision zone to final observation positions
  */
@@ -2275,6 +2680,7 @@ export function sampleFreeStage(stage: CompiledFreeStage, progress: number): Fre
     atoms[id] = {
       id,
       element: a.element,
+      displayLabel: a.displayLabel || a.element,
       position,
       radical: core.mix(a.startRadical, a.endRadical, recombT),
       opacity: core.mix(a.startOpacity, a.endOpacity, recombT),
@@ -2286,21 +2692,32 @@ export function sampleFreeStage(stage: CompiledFreeStage, progress: number): Fre
   const formT = p < 0.52 ? 0 : p > 0.76 ? 1 : core.smooth((p - 0.52) / 0.24);
 
   for (const [k, b] of Object.entries(stage.bonds)) {
-    let weight = 1;
-    if (b.inReactants && b.inProducts) {
-      weight = 1;
-    } else if (b.inReactants) {
-      weight = 1 - breakT;
-    } else {
-      weight = formT;
+    const maxOrd = Math.max(1, b.startOrder, b.endOrder);
+    const strandWeights: number[] = [];
+    for (let s = 0; s < maxOrd; s++) {
+      const inR = s < b.startOrder;
+      const inP = s < b.endOrder;
+      if (inR && inP) {
+        strandWeights.push(1);
+      } else if (inR && !inP) {
+        strandWeights.push(1 - breakT);
+      } else if (!inR && inP) {
+        strandWeights.push(formT);
+      } else {
+        strandWeights.push(0);
+      }
     }
 
+    const weight = Math.max(...strandWeights);
     const op1 = atoms[b.atoms[0]]?.opacity ?? 1;
     const op2 = atoms[b.atoms[1]]?.opacity ?? 1;
     bonds[k] = {
       atoms: b.atoms,
       order: b.order,
+      startOrder: b.startOrder,
+      endOrder: b.endOrder,
       weight,
+      strandWeights,
       opacity: Math.min(op1, op2),
     };
   }

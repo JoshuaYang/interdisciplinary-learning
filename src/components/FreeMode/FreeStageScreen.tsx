@@ -8,6 +8,7 @@ import {
   Download,
   Droplets,
   Film,
+  Hash,
   HelpCircle,
   Loader2,
   Move,
@@ -65,7 +66,8 @@ function classifyChemicalBond(bondLabel: string): {
   primary: ChemicalBondType;
   accepted: ChemicalBondType[];
 } {
-  const parts = bondLabel.split(/[—\-]/).map((s) => s.trim());
+  const cleaned = bondLabel.replace(/\s*\([^)]*\)\s*/g, '').trim();
+  const parts = cleaned.split(/[—\-=≡]/).map((s) => s.trim());
   if (parts.length !== 2) {
     return { primary: 'covalent', accepted: ['covalent'] };
   }
@@ -106,6 +108,7 @@ export const FreeStageScreen: React.FC = () => {
   const setSpeed = useFreeChemStore((s) => s.setSpeed);
   const setScreen = useFreeChemStore((s) => s.setScreen);
   const setStageMoleculeOffset = useFreeChemStore((s) => s.setStageMoleculeOffset);
+  const setStageMoleculeRotation = useFreeChemStore((s) => s.setStageMoleculeRotation);
   const resetStageMoleculeOffsets = useFreeChemStore((s) => s.resetStageMoleculeOffsets);
   const stageDeductions = useFreeChemStore((s) => s.stageDeductions);
   const updateStageDeduction = useFreeChemStore((s) => s.updateStageDeduction);
@@ -119,6 +122,7 @@ export const FreeStageScreen: React.FC = () => {
 
   const [showArrows, setShowArrows] = useState(true);
   const [showVdwShell, setShowVdwShell] = useState(false);
+  const [showAtomIndices, setShowAtomIndices] = useState(false);
   const [moveMode, setMoveMode] = useState(true);
   const [focusedAtomId, setFocusedAtomId] = useState<string | null>(null);
 
@@ -146,6 +150,7 @@ export const FreeStageScreen: React.FC = () => {
 
   const showArrowsRef = useRef(true);
   const showVdwShellRef = useRef(false);
+  const showAtomIndicesRef = useRef(false);
   const moveModeRef = useRef(true);
   const focusedAtomIdRef = useRef<string | null>(null);
 
@@ -156,6 +161,10 @@ export const FreeStageScreen: React.FC = () => {
   useEffect(() => {
     showVdwShellRef.current = showVdwShell;
   }, [showVdwShell]);
+
+  useEffect(() => {
+    showAtomIndicesRef.current = showAtomIndices;
+  }, [showAtomIndices]);
 
   useEffect(() => {
     moveModeRef.current = moveMode;
@@ -229,9 +238,11 @@ export const FreeStageScreen: React.FC = () => {
         dot: THREE.Mesh;
         vdwShell: THREE.Mesh;
         element: string;
+        indexNum?: string;
+        lastIndexed?: boolean;
       }
     >();
-    const bonds = new Map<string, THREE.Mesh[]>();
+    const bonds = new Map<string, THREE.Mesh[][]>();
 
     const mechArrows = new CurvedMechanismArrows();
     root.add(mechArrows.group);
@@ -279,8 +290,20 @@ export const FreeStageScreen: React.FC = () => {
       vdwShell.scale.setScalar(r * 2.18);
       vdwShell.visible = false;
 
+      const idxNum =
+        a.element !== 'H' && a.displayLabel
+          ? a.displayLabel.replace(/^[A-Za-z]+/, '')
+          : undefined;
       root.add(mesh, label, dot, vdwShell);
-      meshes.set(id, { mesh, label, dot, vdwShell, element: a.element });
+      meshes.set(id, {
+        mesh,
+        label,
+        dot,
+        vdwShell,
+        element: a.element,
+        indexNum: idxNum,
+        lastIndexed: false,
+      });
     }
 
     // High-fidelity Microscopic Quantum Bond Cleavage & Formation FX
@@ -288,22 +311,27 @@ export const FreeStageScreen: React.FC = () => {
     root.add(cleavageFX.group);
 
     for (const [k, b] of Object.entries(currentStage.bonds)) {
-      const pair = b.atoms.map(
-        (id) =>
-          new THREE.Mesh(
-            cylinderGeo,
-            new THREE.MeshStandardMaterial({
-              color: new THREE.Color(getElementColor(currentStage.atoms[id].element)),
-              roughness: 0.5,
-              transparent: true,
-            })
-          )
-      );
-      pair.forEach((m) => {
-        m.castShadow = true;
-        root.add(m);
-      });
-      bonds.set(k, pair);
+      const maxOrd = Math.max(1, b.startOrder || 0, b.endOrder || 0, b.order || 1);
+      const strands: THREE.Mesh[][] = [];
+      for (let s = 0; s < maxOrd; s++) {
+        const pair = b.atoms.map(
+          (id) =>
+            new THREE.Mesh(
+              cylinderGeo,
+              new THREE.MeshStandardMaterial({
+                color: new THREE.Color(getElementColor(currentStage.atoms[id].element)),
+                roughness: 0.5,
+                transparent: true,
+              })
+            )
+        );
+        pair.forEach((m) => {
+          m.castShadow = true;
+          root.add(m);
+        });
+        strands.push(pair);
+      }
+      bonds.set(k, strands);
     }
 
     let width = 1;
@@ -346,18 +374,33 @@ export const FreeStageScreen: React.FC = () => {
     const targetPivot = new THREE.Vector3(0, 0, 0);
     let targetZoom = 1.0;
 
-    // Live drag state for repositioning a molecule smoothly before committing to store
+    // Live drag state for repositioning or rotating a molecule smoothly before committing to store
     let draggingMol: {
       pointerId: number;
+      mode: 'move' | 'rotate';
       role: 'reactants' | 'products';
       instanceIdx: number;
       atomIds: Set<string>;
+      centroid: [number, number, number];
       deltaX: number;
       deltaY: number;
+      deltaAngleDeg: number;
     } | null = null;
 
     const getAtomPos = (id: string, basePos: [number, number, number]): [number, number, number] => {
       if (draggingMol && draggingMol.atomIds.has(id)) {
+        if (draggingMol.mode === 'rotate' && Math.abs(draggingMol.deltaAngleDeg) > 0.01) {
+          const rad = (draggingMol.deltaAngleDeg * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const rx = basePos[0] - draggingMol.centroid[0];
+          const ry = basePos[1] - draggingMol.centroid[1];
+          return [
+            draggingMol.centroid[0] + rx * cos - ry * sin,
+            draggingMol.centroid[1] + rx * sin + ry * cos,
+            basePos[2],
+          ];
+        }
         return [basePos[0] + draggingMol.deltaX, basePos[1] + draggingMol.deltaY, basePos[2]];
       }
       return basePos;
@@ -422,6 +465,18 @@ export const FreeStageScreen: React.FC = () => {
           (obj.vdwShell.material as THREE.MeshBasicMaterial).opacity = a.opacity * 0.22;
         }
 
+        // Dynamically toggle indexed element sprite texture (e.g. C1, C2, Br1)
+        const wantIdx = Boolean(showAtomIndicesRef.current && obj.indexNum);
+        if (obj.lastIndexed !== wantIdx) {
+          obj.label.material.map = getElementSpriteTexture(
+            a.element,
+            0,
+            wantIdx ? obj.indexNum : undefined
+          );
+          obj.label.material.needsUpdate = true;
+          obj.lastIndexed = wantIdx;
+        }
+
         obj.label.position
           .copy(obj.mesh.position)
           .addScaledVector(front, radius + 0.02);
@@ -445,60 +500,85 @@ export const FreeStageScreen: React.FC = () => {
       let activeCleavage: ActiveBondCleavage | null = null;
       let minTsDelta = Infinity;
 
-      for (const [k, pair] of bonds) {
+      for (const [k, strands] of bonds) {
         const b = state.bonds[k];
         if (!b || b.weight < 0.01 || b.opacity < 0.02) {
-          pair.forEach((m) => (m.visible = false));
+          strands.forEach((pair) => pair.forEach((m) => (m.visible = false)));
           continue;
         }
         const a = new THREE.Vector3(...getAtomPos(b.atoms[0], state.atoms[b.atoms[0]].position));
         const z = new THREE.Vector3(...getAtomPos(b.atoms[1], state.atoms[b.atoms[1]].position));
         const direction = z.clone().sub(a);
         const len = direction.length();
-        const dirNorm = direction.clone().normalize();
-
-        const isTransitionBond = b.weight > 0.01 && b.weight < 0.94;
-        const normalHalf = len / 2;
-        // Physical fracture gap: as bond weakens, stubs snap back toward parent atoms
-        const gapFactor = isTransitionBond ? Math.pow(1 - b.weight, 1.4) : 0;
-        const stubLen = Math.max(0.04, normalHalf * (1 - gapFactor * 0.72));
-
-        if (isTransitionBond) {
-          const delta = Math.abs(b.weight - 0.5);
-          if (delta < minTsDelta) {
-            minTsDelta = delta;
-            activeCleavage = { id: k, posA: a, posB: z, weight: b.weight };
-          }
+        if (len < 1e-4) {
+          strands.forEach((pair) => pair.forEach((m) => (m.visible = false)));
+          continue;
         }
+        const dirNorm = direction.clone().normalize();
+        const refAxis = Math.abs(dirNorm.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+        const perp = dirNorm.clone().cross(refAxis).normalize();
 
-        pair.forEach((m, i) => {
-          m.visible = true;
-          // Atom 0 stub center is at stubLen / 2; Atom 1 stub center is at len - stubLen / 2
-          const centerDist = i === 0 ? stubLen / 2 : len - stubLen / 2;
-          const stubCenter = a.clone().addScaledVector(dirNorm, centerDist);
-          m.position.copy(stubCenter);
-          m.quaternion.setFromUnitVectors(axis, dirNorm);
+        const strandWeights = b.strandWeights && b.strandWeights.length ? b.strandWeights : [b.weight];
+        const totalStrands = strands.length;
+        const baseRadius = totalStrands === 1 ? 0.066 : totalStrands === 2 ? 0.048 : 0.04;
+        const offsets =
+          totalStrands === 1
+            ? [0]
+            : totalStrands === 2
+            ? [-0.088, 0.088]
+            : [-0.125, 0, 0.125];
 
-          // Necking: middle narrows under mechanical tension
-          const neckFactor = isTransitionBond ? 1 - 0.32 * Math.sin(b.weight * Math.PI) : 1;
-          const bondRadius = 0.066 * neckFactor;
-          m.scale.set(bondRadius, stubLen, bondRadius);
-
-          const mat = m.material as THREE.MeshStandardMaterial;
-          mat.opacity = b.weight * b.opacity;
-          mat.depthWrite = mat.opacity > 0.8;
-          m.castShadow = mat.opacity > 0.8;
-
-          // Transition State Dual-Stage Glow:
-          // Mechanical tension: warm amber (0xf59e0b) -> cleavage phase: excited plasma (0x38bdf8)
-          if (isTransitionBond) {
-            const glowFactor = Math.sin(b.weight * Math.PI);
-            mat.emissive.setHex(b.weight > 0.5 ? 0xf59e0b : 0x38bdf8);
-            mat.emissiveIntensity = glowFactor * 1.5;
-          } else {
-            mat.emissive.setHex(0x000000);
-            mat.emissiveIntensity = 0;
+        strands.forEach((pair, sIdx) => {
+          const w = strandWeights[sIdx] ?? b.weight;
+          if (w < 0.01) {
+            pair.forEach((m) => (m.visible = false));
+            return;
           }
+
+          const isTransitionStrand = w > 0.01 && w < 0.94;
+          const normalHalf = len / 2;
+          const gapFactor = isTransitionStrand ? Math.pow(1 - w, 1.4) : 0;
+          const stubLen = Math.max(0.04, normalHalf * (1 - gapFactor * 0.72));
+          const latShift = perp.clone().multiplyScalar(offsets[sIdx] || 0);
+
+          if (isTransitionStrand) {
+            const delta = Math.abs(w - 0.5);
+            if (delta < minTsDelta) {
+              minTsDelta = delta;
+              activeCleavage = {
+                id: `${k}_s${sIdx}`,
+                posA: a.clone().add(latShift),
+                posB: z.clone().add(latShift),
+                weight: w,
+              };
+            }
+          }
+
+          pair.forEach((m, i) => {
+            m.visible = true;
+            const centerDist = i === 0 ? stubLen / 2 : len - stubLen / 2;
+            const stubCenter = a.clone().addScaledVector(dirNorm, centerDist).add(latShift);
+            m.position.copy(stubCenter);
+            m.quaternion.setFromUnitVectors(axis, dirNorm);
+
+            const neckFactor = isTransitionStrand ? 1 - 0.32 * Math.sin(w * Math.PI) : 1;
+            const bondRadius = baseRadius * neckFactor;
+            m.scale.set(bondRadius, stubLen, bondRadius);
+
+            const mat = m.material as THREE.MeshStandardMaterial;
+            mat.opacity = w * b.opacity;
+            mat.depthWrite = mat.opacity > 0.8;
+            m.castShadow = mat.opacity > 0.8;
+
+            if (isTransitionStrand) {
+              const glowFactor = Math.sin(w * Math.PI);
+              mat.emissive.setHex(w > 0.5 ? 0xf59e0b : 0x38bdf8);
+              mat.emissiveIntensity = glowFactor * 1.5;
+            } else {
+              mat.emissive.setHex(0x000000);
+              mat.emissiveIntensity = 0;
+            }
+          });
         });
       }
 
@@ -515,7 +595,9 @@ export const FreeStageScreen: React.FC = () => {
         let arrowIdx = 0;
 
         for (const [k, b] of Object.entries(state.bonds)) {
-          if (b.weight > 0.02 && b.weight < 0.95 && state.atoms[b.atoms[0]] && state.atoms[b.atoms[1]]) {
+          const sw = b.strandWeights && b.strandWeights.length ? b.strandWeights : [b.weight];
+          const hasActiveStrand = sw.some((w) => w > 0.02 && w < 0.95);
+          if (hasActiveStrand && state.atoms[b.atoms[0]] && state.atoms[b.atoms[1]]) {
             const p1 = new THREE.Vector3(...state.atoms[b.atoms[0]].position);
             const p2 = new THREE.Vector3(...state.atoms[b.atoms[1]].position);
             const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
@@ -598,8 +680,8 @@ export const FreeStageScreen: React.FC = () => {
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       dragDistance = 0;
 
-      // In Move Mode or when holding Shift, check if user clicked a molecule to drag its position
-      if (moveModeRef.current || e.shiftKey) {
+      // In Move Mode or when holding Shift/Alt, check if user clicked a molecule to move or rotate it
+      if (moveModeRef.current || e.shiftKey || e.altKey) {
         const rect = vp.getBoundingClientRect();
         raycaster.setFromCamera(
           new THREE.Vector2(
@@ -620,15 +702,32 @@ export const FreeStageScreen: React.FC = () => {
           const inst = labelList.find((l) => l.atomIds.includes(hitId));
           if (inst && inst.role && typeof inst.instanceIdx === 'number') {
             st.pause();
+            const sample = currentSampleRef.current;
+            let cx = 0, cy = 0, cz = 0, cnt = 0;
+            if (sample) {
+              for (const aid of inst.atomIds) {
+                const aPos = sample.atoms[aid]?.position;
+                if (aPos) {
+                  cx += aPos[0];
+                  cy += aPos[1];
+                  cz += aPos[2];
+                  cnt++;
+                }
+              }
+            }
+            const dragMode: 'move' | 'rotate' = e.altKey ? 'rotate' : 'move';
             draggingMol = {
               pointerId: e.pointerId,
+              mode: dragMode,
               role: inst.role,
               instanceIdx: inst.instanceIdx,
               atomIds: new Set(inst.atomIds),
+              centroid: cnt > 0 ? [cx / cnt, cy / cnt, cz / cnt] : [0, 0, 0],
               deltaX: 0,
               deltaY: 0,
+              deltaAngleDeg: 0,
             };
-            vp.style.cursor = 'grabbing';
+            vp.style.cursor = dragMode === 'rotate' ? 'ew-resize' : 'grabbing';
           }
         }
       }
@@ -643,16 +742,20 @@ export const FreeStageScreen: React.FC = () => {
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (draggingMol && draggingMol.pointerId === e.pointerId) {
-        const worldUnitsPerPx = (camera.top - camera.bottom) / Math.max(1, height);
-        const deltaWorld = new THREE.Vector3(
-          dx * worldUnitsPerPx,
-          -dy * worldUnitsPerPx,
-          0
-        );
-        const invQuat = root.quaternion.clone().invert();
-        deltaWorld.applyQuaternion(invQuat);
-        draggingMol.deltaX += deltaWorld.x;
-        draggingMol.deltaY += deltaWorld.y;
+        if (draggingMol.mode === 'rotate') {
+          draggingMol.deltaAngleDeg -= dx * 0.75;
+        } else {
+          const worldUnitsPerPx = (camera.top - camera.bottom) / Math.max(1, height);
+          const deltaWorld = new THREE.Vector3(
+            dx * worldUnitsPerPx,
+            -dy * worldUnitsPerPx,
+            0
+          );
+          const invQuat = root.quaternion.clone().invert();
+          deltaWorld.applyQuaternion(invQuat);
+          draggingMol.deltaX += deltaWorld.x;
+          draggingMol.deltaY += deltaWorld.y;
+        }
         if (currentSampleRef.current) {
           draw(currentSampleRef.current, useFreeChemStore.getState().progress);
         }
@@ -678,9 +781,21 @@ export const FreeStageScreen: React.FC = () => {
         const finished = draggingMol;
         draggingMol = null;
         vp.style.cursor = moveModeRef.current ? 'grab' : '';
-        if (Math.hypot(finished.deltaX, finished.deltaY) > 0.02) {
-          const st = useFreeChemStore.getState();
-          const rawStage = st.stages.find((s) => s.id === currentStage.stageId);
+        const st = useFreeChemStore.getState();
+        const rawStage = st.stages.find((s) => s.id === currentStage.stageId);
+        if (finished.mode === 'rotate' && Math.abs(finished.deltaAngleDeg) > 1) {
+          const rotMap =
+            finished.role === 'reactants'
+              ? rawStage?.reactantRotations
+              : rawStage?.productRotations;
+          const prevDeg = rotMap?.[finished.instanceIdx] || 0;
+          st.setStageMoleculeRotation(
+            currentStage.stageId,
+            finished.role,
+            finished.instanceIdx,
+            prevDeg + finished.deltaAngleDeg
+          );
+        } else if (finished.mode === 'move' && Math.hypot(finished.deltaX, finished.deltaY) > 0.02) {
           const offMap =
             finished.role === 'reactants'
               ? rawStage?.reactantOffsets
@@ -1044,6 +1159,7 @@ export const FreeStageScreen: React.FC = () => {
         zoom: zoomRef.current,
         showArrows: showArrowsRef.current,
         showVdwShell: showVdwShellRef.current,
+        showAtomIndices: showAtomIndicesRef.current,
         signal: controller.signal,
         onProgress: (info) => setExportProgress(info),
       });
@@ -1184,12 +1300,27 @@ export const FreeStageScreen: React.FC = () => {
                 title={
                   moveMode
                     ? 'Exit Move Molecules mode (back to 3D orbit)'
-                    : 'Move Molecules mode: drag any molecule to adjust its position (or hold Shift + drag)'
+                    : 'Move Molecules mode: drag molecule to move, Alt+drag to rotate'
                 }
                 aria-label="Toggle Move Molecules mode"
                 onClick={() => setMoveMode((v) => !v)}
               >
                 <Move size={16} />
+              </button>
+              <button
+                id="free-atom-indices-toggle"
+                type="button"
+                className="stage-icon-btn"
+                aria-pressed={showAtomIndices}
+                title={
+                  showAtomIndices
+                    ? 'Hide atom numbering (C1, C2, C3...)'
+                    : 'Show atom numbering (C1, C2, C3...)'
+                }
+                aria-label="Toggle atom numbering"
+                onClick={() => setShowAtomIndices((v) => !v)}
+              >
+                <Hash size={16} />
               </button>
               <button
                 id="free-arrows-toggle"
@@ -1228,7 +1359,9 @@ export const FreeStageScreen: React.FC = () => {
               const rawStage = stages.find((s) => s.id === currentStage.stageId);
               const hasCustomOffsets = Boolean(
                 (rawStage?.reactantOffsets && Object.keys(rawStage.reactantOffsets).length > 0) ||
-                  (rawStage?.productOffsets && Object.keys(rawStage.productOffsets).length > 0)
+                  (rawStage?.productOffsets && Object.keys(rawStage.productOffsets).length > 0) ||
+                  (rawStage?.reactantRotations && Object.keys(rawStage.reactantRotations).length > 0) ||
+                  (rawStage?.productRotations && Object.keys(rawStage.productRotations).length > 0)
               );
               if (!moveMode && !hasCustomOffsets) return null;
               return (
@@ -1236,8 +1369,8 @@ export const FreeStageScreen: React.FC = () => {
                   <Move size={13} />
                   <span>
                     {moveMode
-                      ? 'Move Mode Active: Drag any molecule to reposition'
-                      : 'Custom molecule layout applied (Shift + drag to adjust)'}
+                      ? 'Move Mode: Drag molecule to move · Alt + Drag to rotate'
+                      : 'Custom molecule layout applied (Shift/Alt + drag to adjust)'}
                   </span>
                   {hasCustomOffsets && (
                     <button
