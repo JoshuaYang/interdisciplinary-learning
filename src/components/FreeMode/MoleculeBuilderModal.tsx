@@ -347,10 +347,17 @@ export const MoleculeBuilderModal: React.FC = () => {
           primaryNbEls,
           primaryCenter.radical
         );
-        if (!recommendedGeometry) {
+        if (
+          !recommendedGeometry ||
+          (currentNodes.length > 1 && (recommendedGeometry === 'atomic' || recommendedGeometry === 'monatomic')) ||
+          (currentNodes.length > 2 && recommendedGeometry === 'diatomic')
+        ) {
           recommendedGeometry = rec.geometry;
         }
-        if (!recommendedHybridization) {
+        if (
+          !recommendedHybridization ||
+          (currentNodes.length > 2 && recommendedHybridization === 'none' && rec.hybridization !== 'none')
+        ) {
           recommendedHybridization = rec.hybridization;
         }
 
@@ -947,11 +954,141 @@ export const MoleculeBuilderModal: React.FC = () => {
 
   const connectedGraph = useMemo(() => isTopologyConnected(nodes, bonds), [nodes, bonds]);
 
+  // Compute per-heavy-atom numbering (C1, C2, Br1...) & local center recommendations
+  const heavyCenterInfo = useMemo(() => {
+    const elCounts: Record<string, number> = {};
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const adj = new Map<string, { id: string; order: number }[]>();
+    nodes.forEach((n) => adj.set(n.id, []));
+    bonds.forEach((b) => {
+      if (adj.has(b.from) && adj.has(b.to)) {
+        adj.get(b.from)!.push({ id: b.to, order: b.order || 1 });
+        adj.get(b.to)!.push({ id: b.from, order: b.order || 1 });
+      }
+    });
+
+    const list: {
+      node: TopologyNode;
+      label: string;
+      num: string;
+      rec: ReturnType<typeof recommendCenterConfig>;
+      angleKeys: string[];
+      neighborCount: number;
+      maxOrder: number;
+    }[] = [];
+    const byId = new Map<
+      string,
+      {
+        node: TopologyNode;
+        label: string;
+        num: string;
+        rec: ReturnType<typeof recommendCenterConfig>;
+        angleKeys: string[];
+        neighborCount: number;
+        maxOrder: number;
+      }
+    >();
+
+    for (const n of nodes) {
+      if (n.element === 'H') continue;
+      elCounts[n.element] = (elCounts[n.element] || 0) + 1;
+      const num = String(elCounts[n.element]);
+      const label = `${n.element}${num}`;
+      const nbs = adj.get(n.id) || [];
+      const nbEls = nbs.map((nb) => nodeMap.get(nb.id)?.element || 'H');
+      const maxOrder = nbs.reduce((m, nb) => Math.max(m, nb.order), 1);
+
+      // Compute local recommended geometry/hybridization (accounting for double/triple bonds!)
+      let rec = recommendCenterConfig(n.element, nbEls, n.radical);
+      if (n.element === 'C') {
+        if (maxOrder >= 3 || (maxOrder === 2 && nbs.filter((nb) => nb.order === 2).length >= 2)) {
+          rec = { ...rec, geometry: 'linear', hybridization: 'sp' };
+        } else if (maxOrder === 2) {
+          rec = { ...rec, geometry: 'trigonalPlanar', hybridization: 'sp2' };
+        }
+      }
+
+      const angleKeySet = new Set<string>();
+      for (let i = 0; i < nbEls.length; i++) {
+        for (let j = i + 1; j < nbEls.length; j++) {
+          const pair = [nbEls[i], nbEls[j]].sort();
+          angleKeySet.add(`${pair[0]}-${n.element}-${pair[1]}`);
+        }
+      }
+
+      const entry = {
+        node: n,
+        label,
+        num,
+        rec,
+        angleKeys: Array.from(angleKeySet).sort(),
+        neighborCount: nbs.length,
+        maxOrder,
+      };
+      list.push(entry);
+      byId.set(n.id, entry);
+    }
+
+    return { list, byId };
+  }, [nodes, bonds]);
+
+  const activeCenterEntry = useMemo(() => {
+    if (!selectedNodeId) return null;
+    const entry = heavyCenterInfo.byId.get(selectedNodeId);
+    return entry && entry.neighborCount >= 2 ? entry : null;
+  }, [selectedNodeId, heavyCenterInfo]);
+
+  const updateCenterNodeConfig = useCallback(
+    (
+      nodeId: string,
+      patch: {
+        geometry?: string;
+        hybridization?: string;
+        bondAngles?: Record<string, number> | undefined;
+      }
+    ) => {
+      setNodes((prev) =>
+        prev.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
+      );
+    },
+    []
+  );
+
+  const handleCenterAngleChange = useCallback(
+    (nodeId: string, angleKey: string, valStr: string) => {
+      const parsed = Number(valStr);
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id !== nodeId) return n;
+          const nextAngles: Record<string, number> = { ...(n.bondAngles || {}) };
+          if (Number.isFinite(parsed) && parsed > 0) {
+            nextAngles[angleKey] = parsed;
+            const parts = angleKey.split('-');
+            if (parts.length === 3) {
+              nextAngles[`${parts[2]}-${parts[1]}-${parts[0]}`] = parsed;
+            }
+          } else {
+            delete nextAngles[angleKey];
+          }
+          return { ...n, bondAngles: nextAngles };
+        })
+      );
+    },
+    []
+  );
+
   // Structural signature that ignores 2D (x, y) coordinates so moving atoms in 2D doesn't rebuild 3D
   const structuralTopoKey = useMemo(
     () =>
       JSON.stringify({
-        n: nodes.map((n) => [n.id, n.element, n.radical]),
+        n: nodes.map((n) => [
+          n.id,
+          n.element,
+          n.radical,
+          n.geometry || '',
+          n.hybridization || '',
+          n.bondAngles || null,
+        ]),
         b: bonds.map((b) => [b.id, b.from, b.to, b.order]),
       }),
     [nodes, bonds]
@@ -1017,14 +1154,30 @@ export const MoleculeBuilderModal: React.FC = () => {
       bondLengths: parsedLengths,
       bondAngles: parsedAngles,
       description: finalDesc,
-      nodes: nodes.map((n) => ({
-        id: n.id,
-        element: n.element,
-        radical: n.radical,
-        charge: typeof n.charge === 'number' ? n.charge : 0,
-        x: n.x,
-        y: n.y,
-      })),
+      nodes: nodes.map((n) => {
+        const meta = heavyCenterInfo.byId.get(n.id);
+        return {
+          id: n.id,
+          element: n.element,
+          radical: n.radical,
+          charge: typeof n.charge === 'number' ? n.charge : 0,
+          x: n.x,
+          y: n.y,
+          ...(n.geometry
+            ? { geometry: n.geometry }
+            : meta && meta.neighborCount >= 2 && heavyCenterInfo.list.length > 1
+            ? { geometry: meta.rec.geometry }
+            : {}),
+          ...(n.hybridization
+            ? { hybridization: n.hybridization }
+            : meta && meta.neighborCount >= 2 && heavyCenterInfo.list.length > 1
+            ? { hybridization: meta.rec.hybridization }
+            : {}),
+          ...(n.bondAngles && Object.keys(n.bondAngles).length > 0
+            ? { bondAngles: n.bondAngles }
+            : {}),
+        };
+      }),
       bonds: bonds.map((b) => {
         const n1 = nodeMap.get(b.from);
         const n2 = nodeMap.get(b.to);
@@ -1051,6 +1204,7 @@ export const MoleculeBuilderModal: React.FC = () => {
     name,
     formula,
     description,
+    heavyCenterInfo,
   ]);
 
   // 3D molecule model (recomputes only when structural parameters change, NOT when 2D x/y changes)
@@ -1386,9 +1540,11 @@ export const MoleculeBuilderModal: React.FC = () => {
       mesh.position.copy(v);
       root.add(mesh);
 
+      const heavyMeta = heavyCenterInfo.byId.get(a.id);
+      const showIdxIn3D = heavyCenterInfo.list.length > 1 && heavyMeta ? heavyMeta.num : undefined;
       const label = new THREE.Sprite(
         new THREE.SpriteMaterial({
-          map: getElementSpriteTexture(a.element, a.charge || 0),
+          map: getElementSpriteTexture(a.element, a.charge || 0, showIdxIn3D),
           transparent: true,
           depthTest: true,
           depthWrite: false,
@@ -2121,16 +2277,33 @@ export const MoleculeBuilderModal: React.FC = () => {
                               stroke={isSelected ? '#2563eb' : '#475569'}
                               strokeWidth={isSelected ? '2.5' : '1.6'}
                             />
-                            <text
-                              y="5"
-                              textAnchor="middle"
-                              fontSize={n.element === 'H' ? '14' : '16'}
-                              fontWeight="700"
-                              fill={isLight ? '#1e293b' : '#ffffff'}
-                              style={{ pointerEvents: 'none', userSelect: 'none' }}
-                            >
-                              {n.element}
-                            </text>
+                            {(() => {
+                              const heavyMeta = heavyCenterInfo.byId.get(n.id);
+                              const showNum = heavyCenterInfo.list.length > 1 && heavyMeta;
+                              return (
+                                <text
+                                  y="5"
+                                  textAnchor="middle"
+                                  fontSize={n.element === 'H' ? '14' : '16'}
+                                  fontWeight="700"
+                                  fill={isLight ? '#1e293b' : '#ffffff'}
+                                  style={{ pointerEvents: 'none', userSelect: 'none' }}
+                                >
+                                  {n.element}
+                                  {showNum && (
+                                    <tspan
+                                      dx="1"
+                                      dy="5"
+                                      fontSize="11"
+                                      fontWeight="700"
+                                      fill={isLight ? '#0369a1' : '#fde047'}
+                                    >
+                                      {heavyMeta.num}
+                                    </tspan>
+                                  )}
+                                </text>
+                              );
+                            })()}
                             {/* Radical dot (unpaired single electron) */}
                             {n.radical === 1 && (
                               <circle
@@ -2468,32 +2641,131 @@ export const MoleculeBuilderModal: React.FC = () => {
                     </label>
                   </div>
 
-                  {/* Spatial Geometry & Hybridization */}
+                  {/* Spatial Geometry & Hybridization (Supports Global + Per-Atom C1/C2/C3...) */}
                   <div className="param-group-card param-group-geometry">
-                    <div className="param-group-title">
+                    <div className="param-group-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                       <div className="param-title-left">
                         <Layers size={16} className="param-icon geometry-icon" />
-                        <span>Spatial Geometry & Hybridization</span>
+                        <span>
+                          {activeCenterEntry
+                            ? `Atom Center ${activeCenterEntry.label} · Geometry & Hybridization`
+                            : 'Spatial Geometry & Hybridization'}
+                        </span>
                       </div>
+                      {activeCenterEntry &&
+                        (activeCenterEntry.node.geometry ||
+                          activeCenterEntry.node.hybridization ||
+                          (activeCenterEntry.node.bondAngles &&
+                            Object.keys(activeCenterEntry.node.bondAngles).length > 0)) && (
+                          <button
+                            type="button"
+                            className="center-reset-pill-btn"
+                            onClick={() =>
+                              updateCenterNodeConfig(activeCenterEntry.node.id, {
+                                geometry: undefined,
+                                hybridization: undefined,
+                                bondAngles: undefined,
+                              })
+                            }
+                            title={`Reset ${activeCenterEntry.label} to automatic geometry and angles`}
+                          >
+                            Reset {activeCenterEntry.label}
+                          </button>
+                        )}
                     </div>
+
+                    {/* Multi-center Atom Selector Bar (C1, C2, C3...) */}
+                    {heavyCenterInfo.list.filter((e) => e.neighborCount >= 2).length > 1 && (
+                      <div className="center-selector-bar" role="group" aria-label="Select Atom Center">
+                        <button
+                          type="button"
+                          className={`center-chip-btn ${!activeCenterEntry ? 'active' : ''}`}
+                          onClick={() => setSelectedNodeId(null)}
+                        >
+                          All (Global)
+                        </button>
+                        {heavyCenterInfo.list
+                          .filter((e) => e.neighborCount >= 2)
+                          .map((entry) => {
+                            const isSelected = activeCenterEntry?.node.id === entry.node.id;
+                            const effHyb = entry.node.hybridization || entry.rec.hybridization;
+                            const hasCustom = Boolean(
+                              entry.node.geometry ||
+                                entry.node.hybridization ||
+                                (entry.node.bondAngles && Object.keys(entry.node.bondAngles).length > 0)
+                            );
+                            return (
+                              <button
+                                key={entry.node.id}
+                                type="button"
+                                className={`center-chip-btn ${isSelected ? 'active' : ''} ${hasCustom ? 'custom' : ''}`}
+                                onClick={() => {
+                                  setSelectedNodeId(entry.node.id);
+                                  setSelectedBondId(null);
+                                }}
+                                title={`Configure ${entry.label} (${effHyb !== 'none' ? effHyb : entry.rec.geometry})`}
+                              >
+                                <strong>{entry.label}</strong>
+                                {effHyb && effHyb !== 'none' && <small>{effHyb}</small>}
+                                {hasCustom && <i className="center-custom-dot" aria-hidden="true" />}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    )}
+
                     <div className="param-grid-2">
                       <div className="param-field">
-                        <span>Spatial Geometry (geometry)</span>
+                        <span>
+                          {activeCenterEntry
+                            ? `${activeCenterEntry.label} Geometry`
+                            : 'Spatial Geometry (geometry)'}
+                        </span>
                         <CustomSelect
-                          value={geometry}
-                          onChange={(val) => setGeometry(val)}
+                          value={
+                            activeCenterEntry
+                              ? activeCenterEntry.node.geometry || activeCenterEntry.rec.geometry
+                              : geometry
+                          }
+                          onChange={(val) => {
+                            if (activeCenterEntry) {
+                              updateCenterNodeConfig(activeCenterEntry.node.id, { geometry: val });
+                            } else {
+                              setGeometry(val);
+                            }
+                          }}
                           options={GEOMETRY_OPTIONS}
                           placeholder="Select Spatial Geometry…"
                         />
                       </div>
                       <div className="param-field">
-                        <span>Central Hybridization (hybridization)</span>
+                        <span>
+                          {activeCenterEntry
+                            ? `${activeCenterEntry.label} Hybridization`
+                            : 'Central Hybridization (hybridization)'}
+                        </span>
                         <CustomSelect
-                          value={nodes.length <= 2 ? '' : hybridization}
-                          disabled={nodes.length <= 2}
-                          onChange={(val) => setHybridization(val)}
+                          value={
+                            activeCenterEntry
+                              ? activeCenterEntry.node.hybridization || activeCenterEntry.rec.hybridization
+                              : nodes.length <= 2
+                              ? ''
+                              : hybridization
+                          }
+                          disabled={!activeCenterEntry && nodes.length <= 2}
+                          onChange={(val) => {
+                            if (activeCenterEntry) {
+                              updateCenterNodeConfig(activeCenterEntry.node.id, { hybridization: val });
+                            } else {
+                              setHybridization(val);
+                            }
+                          }}
                           options={HYBRIDIZATION_OPTIONS}
-                          placeholder={nodes.length <= 2 ? 'Not applicable (no central atom)' : 'Select Hybridization…'}
+                          placeholder={
+                            !activeCenterEntry && nodes.length <= 2
+                              ? 'Not applicable (no central atom)'
+                              : 'Select Hybridization…'
+                          }
                         />
                       </div>
                     </div>
@@ -2539,31 +2811,108 @@ export const MoleculeBuilderModal: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Bond Angles (°) */}
+                  {/* Bond Angles (°) — Automatically switches to local angles when an atom center C1/C2... is selected */}
                   <div className="param-group-card param-group-angles">
                     <div className="param-group-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <div className="param-title-left">
                         <Compass size={16} className="param-icon compass-icon" />
-                        <span>Bond Angles (bondAngles · in °)</span>
-                      </div>
-                      {activeAngleKeys.length >= 2 && (
-                        <span
-                          style={{
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            color: '#d97706',
-                            background: 'rgba(245, 158, 11, 0.12)',
-                            padding: '2px 8px',
-                            borderRadius: '999px',
-                            border: '1px solid rgba(245, 158, 11, 0.25)',
-                          }}
-                          title="Changing one angle automatically updates geometrically coupled angles around the same center"
-                        >
-                          ⚡ Auto-Coupled 3D Sync
+                        <span>
+                          {activeCenterEntry
+                            ? `Bond Angles around ${activeCenterEntry.label} (°)`
+                            : 'Bond Angles (bondAngles · in °)'}
                         </span>
+                      </div>
+                      {activeCenterEntry ? (
+                        <span className="center-local-badge">Local Center Override</span>
+                      ) : (
+                        activeAngleKeys.length >= 2 && (
+                          <span
+                            style={{
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              color: '#d97706',
+                              background: 'rgba(245, 158, 11, 0.12)',
+                              padding: '2px 8px',
+                              borderRadius: '999px',
+                              border: '1px solid rgba(245, 158, 11, 0.25)',
+                            }}
+                            title="Changing one angle automatically updates geometrically coupled angles around the same center"
+                          >
+                            ⚡ Auto-Coupled 3D Sync
+                          </span>
+                        )
                       )}
                     </div>
-                    {activeAngleKeys.length === 0 ? (
+                    {activeCenterEntry ? (
+                      <div className="param-grid-2">
+                        {activeCenterEntry.angleKeys.map((k) => {
+                          const localVal = activeCenterEntry.node.bondAngles?.[k];
+                          const fallbackVal =
+                            activeCenterEntry.rec.bondAngles[k] ??
+                            Number(bondAnglesInput[k]) ??
+                            (activeCenterEntry.rec.hybridization === 'sp2' ? 120 : 109.5);
+                          const displayVal =
+                            localVal !== undefined
+                              ? String(localVal)
+                              : Number.isFinite(fallbackVal)
+                              ? String(fallbackVal)
+                              : '109.5';
+                          const numVal = Number(displayVal);
+                          const sliderVal =
+                            Number.isFinite(numVal) && numVal >= 30 && numVal <= 180 ? numVal : 120;
+                          const displayKey = k.replace(
+                            `-${activeCenterEntry.node.element}-`,
+                            `-${activeCenterEntry.label}-`
+                          );
+                          return (
+                            <div
+                              key={`${activeCenterEntry.node.id}-${k}`}
+                              className="param-field"
+                              style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}
+                            >
+                              <span className="mono">{displayKey} Angle (°)</span>
+                              <div className="input-unit-wrap">
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="20"
+                                  max="180"
+                                  value={displayVal}
+                                  onChange={(e) =>
+                                    handleCenterAngleChange(
+                                      activeCenterEntry.node.id,
+                                      k,
+                                      e.target.value
+                                    )
+                                  }
+                                />
+                                <span className="input-unit-tag">°</span>
+                              </div>
+                              <input
+                                type="range"
+                                min="60"
+                                max="175"
+                                step="0.5"
+                                value={Math.max(60, Math.min(175, sliderVal))}
+                                onChange={(e) =>
+                                  handleCenterAngleChange(
+                                    activeCenterEntry.node.id,
+                                    k,
+                                    e.target.value
+                                  )
+                                }
+                                style={{
+                                  width: '100%',
+                                  accentColor: '#2563eb',
+                                  cursor: 'pointer',
+                                  height: '4px',
+                                }}
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : activeAngleKeys.length === 0 ? (
                       <div className="param-empty-hint">
                         Monatomic or diatomic species do not require bond angle parameters.
                       </div>
